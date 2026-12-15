@@ -1,8 +1,10 @@
-const CACHE_NAME = 'agy-relay-shell-v13';
+const CACHE_NAME = 'agy-relay-shell-v17';
 const ASSET_CACHE_NAME = 'agy-relay-assets-v1';
 const APP_SHELL_KEY = '/__agy_app_shell';
-const CONVO_IDB_NAME = 'agy-relay-cache-v1';
+const MOBILE_SHELL_KEY = '/__agy_mobile_shell';
+const CONVO_IDB_BASE = 'agy-relay-cache-v1';
 const CONVO_IDB_STORE = 'snapshots';
+let resolvedIdbName = '';
 const CONVO_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CACHE_PATHS = new Set([
   '/main.js',
@@ -14,14 +16,24 @@ const CACHE_PATHS = new Set([
   '/relay-icon-512.png',
   '/relay-mobile.css',
   '/relay-mobile.js',
+  '/relay-file-sheet.js',
   '/relay-plugin/antigravity-context.js',
+  '/m/app.css',
+  '/m/app.js',
 ]);
+
+function isMobileAppNavigatePath(pathname) {
+  return pathname === '/m' || pathname === '/m/' || pathname.startsWith('/m/c/');
+}
 
 function isSpaNavigatePath(pathname) {
   if (pathname === '/' || pathname.startsWith('/c/')) return true;
   if (
+    pathname === '/m' ||
+    pathname.startsWith('/m/') ||
     pathname.startsWith('/relay-') ||
     pathname.startsWith('/_relay_local/') ||
+    pathname === '/files' ||
     pathname === '/push' ||
     pathname === '/setup' ||
     pathname === '/ca.crt'
@@ -79,13 +91,31 @@ self.addEventListener('activate', (event) => {
   })());
 });
 
-function writeIdbSnapshot(key, data) {
+async function resolveConvoIdbName() {
+  if (resolvedIdbName) return resolvedIdbName;
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    const cached = await cache.match(APP_SHELL_KEY);
+    if (cached) {
+      const html = await cached.clone().text();
+      const m = /window\.__AGY_SCOPE_PROJECT__\s*=\s*\{[^<]*?"scopeKey"\s*:\s*"([^"]+)"/.exec(html);
+      if (m && m[1]) {
+        resolvedIdbName = `${CONVO_IDB_BASE}-${m[1]}`;
+        return resolvedIdbName;
+      }
+    }
+  } catch {}
+  return CONVO_IDB_BASE;
+}
+
+async function writeIdbSnapshot(key, data) {
   if (!key || data === undefined || typeof indexedDB === 'undefined' || !indexedDB?.open) {
-    return Promise.resolve();
+    return;
   }
+  const dbName = await resolveConvoIdbName();
   return new Promise((resolve) => {
     try {
-      const openReq = indexedDB.open(CONVO_IDB_NAME, 1);
+      const openReq = indexedDB.open(dbName, 1);
       openReq.onupgradeneeded = () => {
         try {
           const db = openReq.result;
@@ -234,7 +264,7 @@ self.addEventListener('notificationclick', (event) => {
     const isNonSpaPath = (c) => {
       try {
         const p = new URL(c.url).pathname;
-        return p === '/push' || p === '/setup';
+        return p === '/push' || p === '/setup' || p === '/files';
       } catch {
         return false;
       }
@@ -378,6 +408,43 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+
+  if (req.mode === 'navigate' && isMobileAppNavigatePath(url.pathname)) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const cached = await cache.match(MOBILE_SHELL_KEY);
+      const fetchFresh = (async () => {
+        const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ac && cached ? setTimeout(() => ac.abort(), 700) : null;
+        try {
+          const resp = await fetch('/m', {
+            credentials: 'same-origin',
+            cache: 'no-store',
+            ...(ac ? { signal: ac.signal } : {}),
+          });
+          const ct = (resp?.headers?.get('content-type') || '').toLowerCase();
+          if (resp && resp.status === 200 && ct.includes('text/html')) {
+            await cache.put(MOBILE_SHELL_KEY, resp.clone());
+            return resp;
+          }
+          return null;
+        } catch {
+          return null;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      })();
+      const fresh = await fetchFresh;
+      if (fresh) return fresh;
+      if (cached) return cached;
+      try {
+        return await fetch(req);
+      } catch {
+        return Response.error();
+      }
+    })());
+    return;
+  }
 
   if (req.mode === 'navigate' && isSpaNavigatePath(url.pathname)) {
     event.respondWith((async () => {

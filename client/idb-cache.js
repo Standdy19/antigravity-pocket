@@ -1,5 +1,9 @@
   function createIdbSnapshotCache() {
-    const DB_NAME = 'agy-relay-cache-v1';
+    const scopeSuffix =
+      typeof window !== 'undefined' && window.__AGY_SCOPE_PROJECT__ && window.__AGY_SCOPE_PROJECT__.scopeKey
+        ? '-' + String(window.__AGY_SCOPE_PROJECT__.scopeKey)
+        : '';
+    const DB_NAME = 'agy-relay-cache-v1' + scopeSuffix;
     const STORE_NAME = 'snapshots';
     const MAX_CONVO_ENTRIES = 8;
     const TTL_MS = 24 * 60 * 60 * 1000;
@@ -99,37 +103,44 @@
       return hit.data;
     }
 
-    function getConvoAsync(cascadeId, opts = null) {
+    function getConvoRecordAsync(cascadeId, opts = null) {
       if (!cascadeId) return Promise.resolve(null);
       const key = 'convo:' + cascadeId;
       const bypassMemory = Boolean(opts && opts.bypassMemory);
-      const mem = getBoot(key);
-      if (!bypassMemory && mem !== null) return Promise.resolve(mem);
+      const memHit = bootMemory.get(key);
+      const validMem = memHit && Date.now() - memHit.updatedAt <= TTL_MS ? memHit : null;
+      if (memHit && !validMem) bootMemory.delete(key);
+      if (!bypassMemory && validMem !== null) return Promise.resolve(validMem);
       return openDb()
         .then((db) => {
-          if (!db) return bypassMemory ? mem : null;
+          if (!db) return bypassMemory ? validMem : null;
           return new Promise((resolve) => {
             try {
               const tx = db.transaction(STORE_NAME, 'readonly');
               const store = tx.objectStore(STORE_NAME);
               readRecord(store, key).then((rec) => {
                 if (!isFresh(rec)) {
-                  resolve(bypassMemory ? mem : null);
+                  resolve(bypassMemory ? validMem : null);
                   return;
                 }
+                const entry = { data: rec.data, updatedAt: rec.updatedAt };
                 const prev = bootMemory.get(key);
                 if (!prev || rec.updatedAt >= prev.updatedAt) {
-                  bootMemory.set(key, { data: rec.data, updatedAt: rec.updatedAt });
+                  bootMemory.set(key, entry);
                 }
-                resolve(rec.data);
+                resolve(entry);
               });
-              tx.onerror = () => resolve(bypassMemory ? mem : null);
+              tx.onerror = () => resolve(bypassMemory ? validMem : null);
             } catch {
-              resolve(bypassMemory ? mem : null);
+              resolve(bypassMemory ? validMem : null);
             }
           });
         })
-        .catch(() => (bypassMemory ? mem : null));
+        .catch(() => (bypassMemory ? validMem : null));
+    }
+
+    function getConvoAsync(cascadeId, opts = null) {
+      return getConvoRecordAsync(cascadeId, opts).then((rec) => (rec ? rec.data : null));
     }
 
     function pruneOldConvoKeys(store) {
@@ -267,11 +278,43 @@
       return { updates: out };
     }
 
+    function deleteKey(key) {
+      if (!key) return;
+      bootMemory.delete(key);
+      const prev = pendingWrites.get(key);
+      if (prev) {
+        if (prev.kind === 'idle' && typeof cancelIdleCallback === 'function') cancelIdleCallback(prev.id);
+        else clearTimeout(prev.id);
+        pendingWrites.delete(key);
+      }
+      if (!hasIdb()) return;
+      void openDb()
+        .then((db) => {
+          if (!db) return;
+          return new Promise((resolve) => {
+            try {
+              const tx = db.transaction(STORE_NAME, 'readwrite');
+              const store = tx.objectStore(STORE_NAME);
+              store.delete(key);
+              const finish = () => resolve();
+              tx.oncomplete = finish;
+              tx.onerror = finish;
+              tx.onabort = finish;
+            } catch {
+              resolve();
+            }
+          });
+        })
+        .catch(() => {});
+    }
+
     return {
       preloadBootKeys,
       getBoot,
       getConvoAsync,
+      getConvoRecordAsync,
       putDebounced,
+      deleteKey,
       compactSummaries,
     };
   }

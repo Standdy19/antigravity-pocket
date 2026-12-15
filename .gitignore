@@ -1,5 +1,9 @@
 .csearch/
 h3-edge/agy-h3-edge
+h3-edge/agy-h3-edge.exe
+vendor/
+phone-b-project.txt
+scope-project.txt
 .DS_Store
 *.log
 *.pem

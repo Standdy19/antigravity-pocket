@@ -1,13 +1,13 @@
 {
   "name": "agy-web-relay",
   "version": "1.0.0",
-  "description": "Zero-dependency HTTPS + HTTP/2 + HTTP/3 WebTransport reverse proxy and mobile PWA enhancer for local Antigravity language_server.",
+  "description": "Zero-dependency HTTPS + HTTP/2 + HTTP/3 WebTransport reverse proxy for Antigravity with native-feel iOS/iPadOS split-view PWA, live voice chat, single-project isolation, and Windows Tailscale scripts.",
   "type": "module",
   "license": "MIT",
-  "homepage": "https://github.com/xihale/agy-web-relay#readme",
+  "homepage": "https://github.com/Standdy19/agy-web-relay#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/xihale/agy-web-relay.git"
+    "url": "https://github.com/Standdy19/agy-web-relay.git"
   },
   "engines": {
     "node": ">=22.0.0"
@@ -17,8 +17,8 @@
   },
   "scripts": {
     "start": "node agy-web-relay.mjs",
-    "test": "node --test web-push.test.mjs relay-perf.test.mjs",
-    "check": "node --check agy-web-relay.mjs mobile-assets.mjs web-push.mjs ws-deflate-bridge.mjs lib/*.mjs client/*.mjs",
+    "test": "node --test web-push.test.mjs relay-perf.test.mjs project-scope.test.mjs mobile-app.test.mjs",
+    "check": "node --check agy-web-relay.mjs mobile-assets.mjs web-push.mjs ws-deflate-bridge.mjs lib/*.mjs client/*.mjs client/mobile-app/*.mjs",
     "build:h3": "cd h3-edge && go build -trimpath -ldflags='-s -w' -o agy-h3-edge ."
   }
 }

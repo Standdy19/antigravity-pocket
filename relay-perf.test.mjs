@@ -752,7 +752,9 @@ test('MOBILE_JS cold-boot prefetch, 0ms snapshot delivery, AGY_CSRF_UPDATED, and
     assert.equal(sandbox.__APP_CONFIG__.csrfToken, 'fresh-csrf-99');
     assert.equal(lsStore.get('agy_session_csrf_token'), 'fresh-csrf-99');
 
-    // Simulate background (>8s) -> visible resume with dead socket (no pong) -> hot-swap to open standby & replay streams without closing!
+    // Simulate background (>8s) -> visible resume with dead socket (no pong) ->
+    // 1) Survives normal mobile latency (260ms) without falsely dropping/swapping;
+    // 2) After 1200ms with no pong, hot-swaps to open standby & replays streams with refreshed CSRF without closing!
     const visHandler = docListeners.get('visibilitychange');
     assert.equal(typeof visHandler, 'function');
     let closedCount = 0;
@@ -765,9 +767,11 @@ test('MOBILE_JS cold-boot prefetch, 0ms snapshot delivery, AGY_CSRF_UPDATED, and
     assert.ok(earlyNative.sent.some((s) => s.includes('"type":"ping"') && s.includes('__agy_probe_')));
     assert.equal(nativeSockets.length, 2); // standby socket prewarmed in parallel
     await new Promise((r) => setTimeout(r, 260));
+    const hotDonor = nativeSockets[1];
+    assert.equal(hotDonor.sent.length, 0, 'Should not prematurely hot-swap at 260ms under mobile RTT jitter');
+    await new Promise((r) => setTimeout(r, 1020));
     assert.equal(closedCount, 0);
     assert.equal(sock.readyState, 1);
-    const hotDonor = nativeSockets[1];
     assert.ok(hotDonor.sent.some((s) => s.includes('"streamId":"real-1"') && s.includes('StreamAgentStateUpdates')));
 
     // Reply arriving on the swapped donor transport delivers cleanly through sock!
@@ -1596,6 +1600,8 @@ test('MOBILE_JS /c/<uuid> prioritizes StreamAgentStateUpdates, adopts convo pref
     }));
     assert.equal(earlyRaw.sent.length, sentBefore);
 
+    // Allow 0ms microtask IDB hydration to fire BEFORE network frame arrives (never clobbering live data!)
+    await Promise.resolve();
     // Prefetch frame arrives -> rewritten to real-c1 AND flushes deferred JetboxSubscribeToSummaries
     earlyRaw.onmessage(new MessageEvent('message', {
       data: JSON.stringify({ streamId: '__agy_pre_1', type: 'data', payload: { cascadeId: cid, steps: [{ id: 'live-1' }] } }),
@@ -1603,6 +1609,9 @@ test('MOBILE_JS /c/<uuid> prioritizes StreamAgentStateUpdates, adopts convo pref
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(msgs.some((m) => m.streamId === 'real-c1' && m.payload?.steps?.[0]?.id === 'old-idb'));
     assert.ok(msgs.some((m) => m.streamId === 'real-c1' && m.payload?.steps?.[0]?.id === 'live-1'));
+    const oldIdx = msgs.findIndex((m) => m.streamId === 'real-c1' && m.payload?.steps?.[0]?.id === 'old-idb');
+    const liveIdx = msgs.findIndex((m) => m.streamId === 'real-c1' && m.payload?.steps?.[0]?.id === 'live-1');
+    assert.ok(oldIdx < liveIdx, 'Expected IDB cache to arrive before live frame, never overwriting live data');
     assert.ok(earlyRaw.sent.some((s) => s.includes('JetboxSubscribeToSummaries')));
 
     // Close active socket, simulate SW updating IDB while in background, then trigger AGY_OPEN_CASCADE
@@ -2138,6 +2147,311 @@ test('MOBILE_JS AGY_OPEN_CASCADE pushes fresh IDB snapshot into same-convo open 
     swMsgListener?.({ data: { type: 'AGY_OPEN_CASCADE', cascadeId: cid, url: `/c/${cid}` } });
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(backoffWoke, true);
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});
+
+test('CSRF auto-refresh interceptor rewrites stale WS & HTTP CSRF tokens without parsing upstream frames', async () => {
+  const { createCsrfWsInterceptor } = await import('./lib/ws-upgrade.mjs');
+  const { buildH2UpstreamHeaders } = await import('./lib/cli-tls.mjs');
+  const { FILE_SHEET_JS } = await import('./mobile-assets.mjs');
+
+  assert.doesNotThrow(() => new vm.Script(FILE_SHEET_JS, { filename: 'relay-file-sheet.js' }));
+
+  // HTTP header CSRF refresh
+  const h2Headers = buildH2UpstreamHeaders(
+    {
+      method: 'POST',
+      url: '/exa.language_server_pb.LanguageServerService/JetboxSubscribeToSummaries',
+      headers: {
+        'x-codeium-csrf-token': 'stale-token',
+        'content-type': 'application/connect+json',
+      },
+    },
+    13156,
+    { forceIdentity: false, stripConditional: false, csrfToken: 'fresh-token-123' },
+  );
+  assert.equal(h2Headers['x-codeium-csrf-token'], 'fresh-token-123');
+
+  // WS interceptor rewrites stale token on start frames and leaves onUpstreamMessage undefined when unscoped
+  const ic = createCsrfWsInterceptor({
+    getTargetInfo: async () => ({ port: 13156, csrfToken: 'fresh-token-123' }),
+  });
+  assert.equal(ic.onUpstreamMessage, undefined);
+  const startRaw = JSON.stringify({
+    streamId: 's1',
+    type: 'start',
+    procedure: '/exa.language_server_pb.LanguageServerService/JetboxSubscribeToSummaries',
+    stream: true,
+    headers: { 'x-codeium-csrf-token': ['stale-old-token'] },
+    payload: {},
+  });
+  const res = await ic.onClientMessage(startRaw);
+  assert.equal(res.action, 'forward');
+  assert.equal(JSON.parse(res.text).headers['x-codeium-csrf-token'][0], 'fresh-token-123');
+
+  // Ping frame passes untouched fast-path
+  const pingRaw = JSON.stringify({ streamId: 'p1', type: 'ping' });
+  const pingRes = await ic.onClientMessage(pingRaw);
+  assert.equal(pingRes.text, pingRaw);
+
+  // injectMobileHead strips Google preconnects and embeds __AGY_RELAY_CFG__
+  const patched = injectMobileHead(
+    '<html><head><link rel="preconnect" href="https://fonts.googleapis.com" /><link rel="preconnect" href="https://www.gstatic.com" /><script>window.__APP_CONFIG__={"csrfToken":"t"};</script></head><body><script src="/main.js"></script></body></html>',
+    { '/main.js': 'abcd1234' },
+    { css: 'body{}', js: 'void 0;' },
+    { hasH3: false, fileSheetUrl: '/relay-file-sheet.js?v=11223344' },
+  );
+  assert.ok(!patched.includes('fonts.googleapis.com'));
+  assert.ok(!patched.includes('www.gstatic.com'));
+  assert.ok(patched.includes('"hasH3":false'));
+  assert.ok(patched.includes('/relay-file-sheet.js?v=11223344'));
+});
+
+test('MOBILE_JS prevents stale/empty convo cache clobbering, respects hasH3=false, and handles early AGY_CSRF_UPDATED', async () => {
+  const timers = new Set();
+  const intervals = new Set();
+  const trackTimeout = (fn, ms = 0, ...args) => {
+    const id = setTimeout(() => {
+      timers.delete(id);
+      fn(...args);
+    }, ms);
+    timers.add(id);
+    return id;
+  };
+  const trackClearTimeout = (id) => {
+    timers.delete(id);
+    clearTimeout(id);
+  };
+  const trackInterval = (fn, ms = 0, ...args) => {
+    const id = setInterval(fn, ms, ...args);
+    intervals.add(id);
+    return id;
+  };
+  const trackClearInterval = (id) => {
+    intervals.delete(id);
+    clearInterval(id);
+  };
+
+  const cid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const idbData = new Map();
+  const reqWrap = (run) => {
+    const req = { result: undefined, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+    queueMicrotask(() => run(req));
+    return req;
+  };
+  const db = {
+    objectStoreNames: { contains: () => true },
+    createObjectStore: () => ({}),
+    close: () => {},
+    transaction: () => {
+      const tx = { oncomplete: null, onerror: null, onabort: null };
+      const store = {
+        get: (k) => reqWrap((req) => { req.result = idbData.get(k); req.onsuccess?.(); }),
+        put: (v) => reqWrap((req) => { idbData.set(v.key, v); req.result = v.key; req.onsuccess?.(); }),
+        delete: (k) => reqWrap((req) => { idbData.delete(k); req.onsuccess?.(); }),
+        getAllKeys: () => reqWrap((req) => { req.result = Array.from(idbData.keys()); req.onsuccess?.(); }),
+      };
+      tx.objectStore = () => store;
+      trackTimeout(() => tx.oncomplete?.(), 2);
+      return tx;
+    },
+  };
+
+  let wtAttempts = 0;
+  class SpyWT {
+    constructor() {
+      wtAttempts++;
+      this.ready = Promise.reject(new Error('should not be called'));
+      this.closed = new Promise(() => {});
+    }
+    close() {}
+  }
+
+  const sockets = [];
+  class MockWS extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      sockets.push(this);
+      trackTimeout(() => {
+        if (this.readyState !== 0) return;
+        this.readyState = 1;
+        this.onopen?.(new Event('open'));
+        this.dispatchEvent(new Event('open'));
+      }, 2);
+    }
+    send(raw) {
+      this.sent.push(raw);
+    }
+    close(code = 1000, reason = '') {
+      this.readyState = 3;
+      this.onclose?.({ code, reason, wasClean: true });
+    }
+  }
+
+  let swMsgListener = null;
+  const lsMap = new Map([['agy_session_csrf_token', 'old-csrf']]);
+  const sandbox = {
+    URL,
+    Event,
+    EventTarget,
+    MessageEvent,
+    CloseEvent: class CloseEvent extends Event {
+      constructor(type, init = {}) {
+        super(type);
+        this.code = init.code ?? 1000;
+      }
+    },
+    TextDecoder,
+    TextEncoder,
+    DecompressionStream: class {},
+    WebTransport: SpyWT,
+    WebSocket: MockWS,
+    Response,
+    indexedDB: { open: () => reqWrap((req) => { req.result = db; req.onsuccess?.(); }) },
+    setTimeout: trackTimeout,
+    clearTimeout: trackClearTimeout,
+    setInterval: trackInterval,
+    clearInterval: trackClearInterval,
+    queueMicrotask,
+    requestAnimationFrame: (fn) => trackTimeout(fn, 0),
+    __APP_CONFIG__: { csrfToken: 'old-csrf' },
+    __AGY_RELAY_CFG__: { hasH3: false, fileSheetUrl: '/relay-file-sheet.js?v=1' },
+    localStorage: {
+      length: 0,
+      key: () => null,
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+    },
+    navigator: {
+      serviceWorker: {
+        register: async () => ({}),
+        addEventListener: (type, fn) => { if (type === 'message') swMsgListener = fn; },
+      },
+    },
+    document: {
+      readyState: 'loading', // DOMContentLoaded has NOT fired yet!
+      head: { appendChild: () => {} },
+      documentElement: { style: { setProperty: () => {}, removeProperty: () => {} }, appendChild: () => {} },
+      createElement: () => ({ setAttribute: () => {}, append: () => {} }),
+      addEventListener: () => {},
+      querySelector: () => null,
+      getElementById: () => null,
+      getElementsByTagName: () => [],
+      visibilityState: 'visible',
+    },
+    location: {
+      protocol: 'https:',
+      host: 'relay.example:8421',
+      origin: 'https://relay.example:8421',
+      href: 'https://relay.example:8421/',
+      pathname: '/',
+      search: '',
+    },
+    fetch: async () => new Response('{}', { status: 200 }),
+    addEventListener: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+
+  try {
+    vm.runInNewContext(MOBILE_JS, sandbox);
+
+    // 1. hasH3: false skips WebTransport completely (0 attempts)
+    assert.equal(wtAttempts, 0);
+
+    // 2. SW message listener is attached IMMEDIATELY even while document.readyState === 'loading'
+    assert.equal(typeof swMsgListener, 'function');
+    swMsgListener({ data: { type: 'AGY_CSRF_UPDATED', csrfToken: 'early-fresh-csrf' } });
+    assert.equal(sandbox.__APP_CONFIG__.csrfToken, 'early-fresh-csrf');
+    assert.equal(lsMap.get('agy_session_csrf_token'), 'early-fresh-csrf');
+
+    await new Promise((r) => setTimeout(r, 15));
+    const sock = new sandbox.WebSocket('wss://relay.example:8421/connect-websocket');
+    const msgs = [];
+    sock.addEventListener('message', (ev) => msgs.push(JSON.parse(ev.data)));
+
+    // 3. Empty 0-step initial frame is NEVER cached
+    sock.send(JSON.stringify({
+      streamId: 'st-empty',
+      type: 'start',
+      procedure: '/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates',
+      stream: true,
+      payload: { conversationId: cid, initialStepsPageBounds: { startIndex: -50 } },
+    }));
+    sockets[0].onmessage(new MessageEvent('message', {
+      data: JSON.stringify({
+        streamId: 'st-empty',
+        type: 'data',
+        payload: { update: { mainTrajectoryUpdate: { stepsUpdate: { totalLength: 0, steps: [] } } } },
+      }),
+    }));
+    await new Promise((r) => setTimeout(r, 270));
+    assert.equal(idbData.has(`convo:${cid}`), false, 'Empty 0-step snapshot must NOT be cached');
+
+    // 4. Full snapshot IS cached, then invalidated as soon as live diff advances the conversation
+    sock.send(JSON.stringify({
+      streamId: 'st-live',
+      type: 'start',
+      procedure: '/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates',
+      stream: true,
+      payload: { conversationId: cid, initialStepsPageBounds: { startIndex: -50 } },
+    }));
+    sockets[0].onmessage(new MessageEvent('message', {
+      data: JSON.stringify({
+        streamId: 'st-live',
+        type: 'data',
+        payload: {
+          update: {
+            turnsUpdate: { totalLength: 2, turns: [{ index: 0 }, { index: 1 }] },
+            mainTrajectoryUpdate: { stepsUpdate: { totalLength: 10, steps: Array.from({ length: 10 }, (_, i) => ({ i })) } },
+          },
+        },
+      }),
+    }));
+    await new Promise((r) => setTimeout(r, 270));
+    assert.equal(idbData.has(`convo:${cid}`), true);
+
+    // Next live incremental frame arrives (totalLength 12) -> invalidates stale snapshot!
+    sockets[0].onmessage(new MessageEvent('message', {
+      data: JSON.stringify({
+        streamId: 'st-live',
+        type: 'data',
+        payload: {
+          update: {
+            mainTrajectoryUpdate: { stepsUpdate: { totalLength: 12, steps: [{ i: 11 }] } },
+          },
+        },
+      }),
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(idbData.has(`convo:${cid}`), false, 'Live diff must invalidate stale Frame-1 snapshot');
+
+    // 5. Stale IDB record with fewer steps (totalLength 5 < live 12) must NOT be injected on notification tap
+    idbData.set(`convo:${cid}`, {
+      key: `convo:${cid}`,
+      data: {
+        update: {
+          turnsUpdate: { totalLength: 1, turns: [{ index: 0 }] },
+          mainTrajectoryUpdate: { stepsUpdate: { totalLength: 5, steps: Array.from({ length: 5 }, (_, i) => ({ i })) } },
+        },
+      },
+      updatedAt: Date.now() + 500,
+    });
+    const beforeCount = msgs.length;
+    swMsgListener({ data: { type: 'AGY_OPEN_CASCADE', cascadeId: cid, url: `/c/${cid}` } });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(msgs.length, beforeCount, 'Stale IDB with fewer totalLength steps must NEVER roll back live stream');
   } finally {
     for (const id of timers) clearTimeout(id);
     for (const id of intervals) clearInterval(id);

@@ -1,62 +1,139 @@
-# agy-web-relay
+# agy-web-relay — Native-Feel iOS / iPadOS PWA & Project-Isolated Relay for Antigravity
 
-零依赖的 Antigravity 本地 Web 反向代理与移动端 PWA 增强中继。通过 EasyTier 等虚拟局域网或本地回环，从手机浏览器安全直连本机 `language_server` Web 界面。
+English | [简体中文](./README.zh-CN.md)
 
-## 核心能力
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
+[![Dependencies: Zero](https://img.shields.io/badge/npm%20dependencies-0-success.svg)](#)
 
-- **双协议传输与保活**：内置 `node:http2` 服务与可选 Go HTTP/3 + WebTransport 边缘代理（`h3-edge`），移动端自动通过 Happy Eyeballs 竞速回退到 `wss://`，并在客户端与上游双向启用 HTTP/2 PING 与 TCP Keep-Alive。
-- **WebSocket 压缩桥接**：实现流水线化的 RFC 7692 `permessage-deflate` 桥接与 WebTransport 帧复用，降低实时状态流传输体积。
-- **四层冷启动加速**：`#root:empty` 即时视觉骨架 + Service Worker SPA App Shell 缓存 + IndexedDB（`agy-relay-cache-v1`）离线快照水合 + 首屏状态流预取与接管，消除进入会话的白屏等待。
-- **移动端适配与 Web Push**：自动注入移动端视口与抽屉交互、支持 VAPID + RFC 8291 加密的后台任务完成/等待通知推送，通知点击直接在 SPA 内跳转不丢失运行状态。
-- **本机预览反代**：通过 `/_relay_local/<proto>/<port>/...` 转发本地开发服务器页面，自动改写绝对路径与 `iframe` 策略。
-- **零外部 npm 依赖**：服务端与前端逻辑全部基于 Node.js 标准库（`>=22`）及原生浏览器 API；仅可选 HTTP/3 边缘组件使用 Go 构建。
+> **Upstream Attribution**: Forked from and built on top of [`xihale/agy-web-relay`](https://github.com/xihale/agy-web-relay) (MIT License). All original zero-dependency HTTP/2, optional Go HTTP/3 WebTransport, RFC 7692 WebSocket compression, and Web Push capabilities are preserved and extended with a full native-feel mobile/iPad client, real-time voice chat, single-project hard isolation, project file manager, and turnkey Windows + Tailscale background scripts.
 
-## 快速开始
+Access and control your local **Google Antigravity** desktop agent from **iPhone, iPad, or any mobile browser** over a private Tailscale / EasyTier network — with native iOS 120Hz gestures, iPadOS split-view, live voice calls, file transfers, and optional per-device single-project sandboxing.
 
-### 1. 仅使用 Node.js 启动（HTTP/2 + WSS）
+---
+
+## What's New vs. Upstream
+
+| Capability | Upstream `agy-web-relay` | This Enhanced Edition |
+|---|---|---|
+| **Mobile UI (`/m`)** | Patches desktop SPA with mobile CSS & drawer | Dedicated **Native-Feel iOS / iPadOS PWA (`/m`)** — 3-layer GPU 120Hz edge-swipe navigation, lightweight slim API + SSE, zero desktop bundle bloat |
+| **iPadOS Support** | Single-column mobile view | **Adaptive iPadOS Split-View** (collapsible sidebar with `⌘\` shortcut + right chat pane) |
+| **Real-Time Voice** | — | **Live Bidirectional Voice Call (`/voice/ws`)** with animated orb, live user/AI captions, mute/hangup controls + in-composer voice memo recording |
+| **Single-Project Isolation** | Single shared view of all projects | **Hard Server-Side Project Scope (`--scope-project`)** — lock a secondary port (e.g., `8422`) to one Antigravity project, block cross-project RPCs/mutations, redact host email, isolate IndexedDB & Web Push |
+| **Project File Manager** | — | Built-in **Upload / Browse / Range Download / Mkdir / Delete** (`/relay-files/*`, up to 512 MiB per file, path-traversal safe, isolated in scoped mode) |
+| **Quota & Model Controls** | Desktop UI controls | **Live Model Quota Ring Gauge**, instant model switcher, quick `/` slash-command picker, interactive tool-approval & queue docks |
+| **Media & Reader UX** | Basic browser links | **Fullscreen Markdown / Artifact Reader** + **iOS-Safe Image Lightbox** (swipe-down dismiss, native Share-to-Photos, zero PWA navigation trap) + direct camera/photo upload |
+| **Windows + Tailscale Setup** | Linux/systemd focus | **Turnkey Windows PowerShell / VBS / BAT Scripts** — auto-detects Tailscale/EasyTier IP, hidden background auto-restart daemon, dual-relay launcher (`8421` + `8422`) |
+
+---
+
+## Core Architecture Highlights
+
+- **Zero External npm Dependencies**: Server and mobile PWA run strictly on **Node.js `>= 22`** standard library and vanilla browser APIs (only the optional `h3-edge` HTTP/3 proxy uses Go).
+- **Ultra-Fast Mobile Cold Start**:
+  - Dedicated `/m` App Shell + scoped Service Worker cache + monotonic IndexedDB snapshot cache (`agy-mobile-app-v1`).
+  - Classic `/` desktop SPA still retains 4-layer cold-start acceleration (`#root:empty` shell + SW + IDB + stream prefetch) and automatic CSRF refresh.
+- **Transport & Reliability**: Built-in `node:http2` + WSS with pooled RFC 7692 `permessage-deflate` compression, optional Go HTTP/3 + WebTransport edge proxy (`--http3`) with Happy Eyeballs fallback, HTTP/2 PING & TCP Keep-Alive, and VAPID + RFC 8291 encrypted Web Push notifications.
+- **Defense-in-Depth Project Isolation**: When `--scope-project <name-or-uuid>` is active, both HTTP Connect-JSON streams and WebSocket frames are filtered server-side, `StartCascade` is automatically bound to the target project, project-level mutations (`CreateProject`, `DeleteProject`, etc.) are blocked, and `/voice/ws` & `/relay-files/` enforce the same boundary.
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Node.js `>= 22.0.0`**
+- **OpenSSL** in `PATH` (for first-time self-signed local CA certificate generation; on Windows, Git for Windows includes `openssl.exe`)
+- **Tailscale** or **EasyTier** running on both your host computer and your iPhone / iPad
+- **Google Antigravity** running on the host computer
+
+### Option A: Windows One-Click Setup (Recommended for Tailscale)
+
+1. Clone this repository:
+   ```powershell
+   git clone https://github.com/Standdy19/agy-web-relay.git
+   cd agy-web-relay
+   ```
+2. Start the relay (auto-detects your Tailscale IPv4 address):
+   - **Interactive console**: Double-click `启动手机远程中继.bat` (or run `.\start-relay.ps1 -NoAuth`)
+   - **Silent hidden background service (auto-restarts on exit)**: Double-click `start-relay-hidden.vbs` (you can place a shortcut to it in `shell:startup` for automatic login startup)
+3. Connect from iPhone / iPad (with Tailscale enabled):
+   - **First-time HTTPS CA trust**: Open `https://<your-tailscale-ip>:8421/setup` in Safari, download & install the profile in **Settings → General → VPN & Device Management**, then enable full trust in **Settings → General → About → Certificate Trust Settings**.
+   - **Daily use (Native-feel PWA)**: Open `https://<your-tailscale-ip>:8421/m` in Safari → tap **Share → Add to Home Screen**.
+   - **Optional Web Push**: Open `https://<your-tailscale-ip>:8421/push` from the Home Screen PWA to subscribe to task completion / waiting alerts.
+
+### Option B: Secondary Isolated Relay (Share One Project on Port `8422`)
+
+Want to give a family member, collaborator, or secondary device access to **only one specific Antigravity project** without exposing your other projects or personal email?
+
+1. Copy `phone-b-project.example.txt` to `phone-b-project.txt` and put your exact Antigravity project name (or project UUID) on the active line.
+2. Start the isolated secondary relay:
+   - **Windows**: Double-click `启动手机B隔离中继.bat` (interactive) or `start-relay-phone-b-hidden.vbs` (silent background).
+   - **CLI (any OS)**:
+     ```bash
+     node agy-web-relay.mjs --bind <your-tailscale-ip> --port 8422 --scope-project "Your Project Name"
+     ```
+3. Point the secondary phone/iPad to `https://<your-tailscale-ip>:8422/m`.
+
+### Option C: macOS / Linux CLI
 
 ```bash
-git clone https://github.com/xihale/agy-web-relay.git
+git clone https://github.com/Standdy19/agy-web-relay.git
 cd agy-web-relay
-node agy-web-relay.mjs --wait-easytier --port 8421
+
+# With Basic Auth (default)
+node agy-web-relay.mjs --bind <your-tailscale-or-easytier-ip> --port 8421
+
+# On a trusted private Tailscale/EasyTier tailnet only:
+node agy-web-relay.mjs --bind <your-tailscale-or-easytier-ip> --no-auth --port 8421
 ```
 
-若仅运行在受信私有 EasyTier 虚拟局域网内，可追加 `--no-auth` 关闭 Basic Auth：
-
-```bash
-node agy-web-relay.mjs --wait-easytier --no-auth --port 8421
-```
-
-### 2. 可选：构建并启用 HTTP/3 + WebTransport 边缘代理（Go）
+Optional Go HTTP/3 + WebTransport edge proxy:
 
 ```bash
 npm run build:h3
 node agy-web-relay.mjs --wait-easytier --no-auth --port 8421 --http3
 ```
 
-当 `h3-edge/agy-h3-edge` 未构建或不存在时，`--http3` 会自动回退为 HTTP/2 服务。
+---
 
-## 常用路由
+## Security Notice
 
-| 路径 | 用途 |
+> **IMPORTANT**: The `--no-auth` flag disables HTTP Basic Auth (helpful on iOS Safari where self-signed certificates + HTTP 401 Basic Auth can stall `/setup` and PWA assets). **ONLY use `--no-auth` when bound exclusively to a private Tailscale / EasyTier virtual LAN interface (`--bind 100.x.x.x`). NEVER expose a `--no-auth` relay directly to the public internet.**
+
+---
+
+## Routes Reference
+
+| Path | Purpose |
 |---|---|
-| `/` 与 `/c/<uuid>` | 代理 Antigravity SPA 主界面与指定会话 |
-| `/setup` | 移动端 HTTPS 根证书下载与信任指引页 |
-| `/ca.crt` | 直接下载本机自动生成的 CA 根证书 |
-| `/push` | 多设备 Web Push 订阅管理与测试推送页 |
-| `/relay-health` | 返回当前已发现的 `language_server` 状态与端口（`200` / `503`） |
-| `/_relay_local/<proto>/<port>/` | 本机 Web 服务（HTTP/HTTPS/WS）反向代理前缀 |
+| `/m` and `/m/c/<uuid>` | **Native-feel iOS / iPadOS Mobile PWA** (recommended for phones & tablets) |
+| `/m/api/*` | Slim JSON & SSE backend endpoints powering the mobile PWA |
+| `/voice/ws` | Bidirectional real-time voice chat WebSocket bridge |
+| `/relay-files/*` | Project file manager API (`roots`, `list`, `upload`, `download`, `mkdir`, `delete`) |
+| `/` and `/c/<uuid>` | Classic patched Antigravity desktop SPA proxy |
+| `/setup` and `/ca.crt` | Mobile HTTPS root CA certificate installer & direct `.crt` download |
+| `/push` | Multi-device Web Push subscription manager & test trigger |
+| `/relay-health` | Local `language_server` discovery status (`200` / `503`) |
+| `/_relay_local/<proto>/<port>/` | Reverse proxy for local dev servers with path & iframe rewriting |
 
-## 检查与测试
+---
+
+## Checks & Automated Tests
 
 ```bash
 npm run check
 npm test
-cd h3-edge && go vet ./...
 ```
 
-## 延伸文档
+All 45 unit & end-to-end tests cover the mobile PWA shell & slim API, single-project hard isolation (HTTP Connect-JSON + WS + file manager + Web Push), IndexedDB/SW caching, WebSocket deflate pooling, and VAPID/RFC 8291 encryption.
 
-- [CLI 参数、环境变量与 systemd 部署](docs/configuration.md)
-- [模块架构、请求链路与多层缓存](docs/architecture.md)
-- [移动端 PWA、CA 证书、Web Push 与插件桥接](docs/mobile-pwa.md)
+## Additional Documentation
+
+- [CLI Options, Environment Variables & systemd Deployment](./docs/configuration.md)
+- [Architecture, Request Pipeline & Multi-Layer Cache](./docs/architecture.md)
+- [Mobile PWA, CA Certificates, Web Push & Plugin Bridges](./docs/mobile-pwa.md)
+
+## License
+
+[MIT](./LICENSE) — Original work by `agy-web-relay` contributors (`xihale/agy-web-relay`), enhancements by `Standdy19`.

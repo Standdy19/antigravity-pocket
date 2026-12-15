@@ -259,11 +259,11 @@
       retryCount = 0;
       wakeControlBackoff?.();
       checkRelayHealth();
-      triggerSocketProbe?.(1500, { timeoutMs: 200, prewarmStandby: true });
+      triggerSocketProbe?.(1500, { timeoutMs: 1200, prewarmStandby: true });
     });
     window.addEventListener?.('pageshow', () => {
       wakeControlBackoff?.();
-      triggerSocketProbe?.(1500, { timeoutMs: 200, prewarmStandby: true });
+      triggerSocketProbe?.(1500, { timeoutMs: 1200, prewarmStandby: true });
     });
     document.addEventListener?.('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
@@ -272,7 +272,7 @@
         retryCount = 0;
         if (hiddenMs >= 3000) wakeControlBackoff?.();
         checkRelayHealth();
-        triggerSocketProbe?.(1500, { timeoutMs: hiddenMs >= 5000 ? 200 : 450, prewarmStandby: hiddenMs >= 5000 });
+        triggerSocketProbe?.(1500, { timeoutMs: hiddenMs >= 5000 ? 1200 : 1500, prewarmStandby: hiddenMs >= 5000 });
       } else {
         hiddenAt = Date.now();
         clearRetryTimer();
@@ -281,7 +281,7 @@
     if (typeof setInterval === 'function' && triggerSocketProbe) {
       setInterval(() => {
         if (document.visibilityState === 'visible') {
-          triggerSocketProbe(12000, { timeoutMs: 600, prewarmStandby: false });
+          triggerSocketProbe(12000, { timeoutMs: 1500, prewarmStandby: false });
         }
       }, 15000);
     }
@@ -435,33 +435,6 @@
 
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
       navigator.serviceWorker.register?.('/sw.js')?.catch?.(() => {});
-      navigator.serviceWorker.addEventListener?.('message', (event) => {
-        const data = event?.data;
-        if (data && data.type === 'AGY_ASSET_UPDATED') {
-          updateAvailable = true;
-          setOfflineBanner(true, '发现新版本资源，建议刷新页面', '立即刷新', () => location.reload());
-        } else if (data && data.type === 'AGY_CSRF_UPDATED' && typeof data.csrfToken === 'string' && data.csrfToken) {
-          try {
-            window.__APP_CONFIG__ = { ...(window.__APP_CONFIG__ || {}), csrfToken: data.csrfToken };
-            if (window.localStorage?.getItem('agy_session_csrf_token') !== null) {
-              window.localStorage.setItem('agy_session_csrf_token', data.csrfToken);
-            }
-          } catch {}
-        } else if (data && data.type === 'AGY_OPEN_CASCADE') {
-          let cascadeId = typeof data.cascadeId === 'string' ? data.cascadeId : '';
-          if (!cascadeId && data.url) {
-            try {
-              const target = new URL(data.url, location.origin);
-              const m = target.pathname.match(/^\/c\/([^/?#]+)/);
-              if (m) {
-                try { cascadeId = decodeURIComponent(m[1]); } catch { cascadeId = m[1]; }
-              }
-            } catch {}
-          }
-          prepareNotificationCascade?.(cascadeId);
-          dispatchCascadeOpen(cascadeId, data.url);
-        }
-      });
 
       if (window === window.top && 'PushManager' in window && typeof Notification !== 'undefined') {
         navigator.serviceWorker.ready
@@ -514,9 +487,61 @@
       } else {
         setTimeout(injectContextPlugin, 80);
       }
-    }
 
-    initMobileFileSheet();
+      const isMobilePickerEnv =
+        typeof HTMLInputElement !== 'undefined' &&
+        HTMLInputElement.prototype &&
+        (window.matchMedia?.('(pointer: coarse)')?.matches ||
+          /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
+      if (isMobilePickerEnv && !window.__agyMobileFilePickerPatched) {
+        const injectFileSheet = () => {
+          if (window.__agyMobileFilePickerPatched || document.querySelector?.('script[data-agy-relay="file-sheet"]')) return;
+          const script = document.createElement('script');
+          script.src = window.__AGY_RELAY_CFG__?.fileSheetUrl || '/relay-file-sheet.js';
+          script.defer = true;
+          script.setAttribute('data-agy-relay', 'file-sheet');
+          (document.head || document.documentElement)?.appendChild(script);
+        };
+        if (typeof requestIdleCallback === 'function') {
+          requestIdleCallback(injectFileSheet, { timeout: 300 });
+        } else {
+          setTimeout(injectFileSheet, 120);
+        }
+      }
+    }
+  }
+
+  // Attach Service Worker message listener immediately (before /main.js parses) so early
+  // AGY_CSRF_UPDATED / AGY_OPEN_CASCADE messages from SW revalidation are never missed.
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener?.('message', (event) => {
+      const data = event?.data;
+      if (data && data.type === 'AGY_ASSET_UPDATED') {
+        updateAvailable = true;
+        setOfflineBanner(true, '发现新版本资源，建议刷新页面', '立即刷新', () => location.reload());
+      } else if (data && data.type === 'AGY_CSRF_UPDATED' && typeof data.csrfToken === 'string' && data.csrfToken) {
+        try {
+          window.__APP_CONFIG__ = { ...(window.__APP_CONFIG__ || {}), csrfToken: data.csrfToken };
+          if (window.localStorage?.getItem('agy_session_csrf_token') !== null) {
+            window.localStorage.setItem('agy_session_csrf_token', data.csrfToken);
+          }
+        } catch {}
+        onRelayCsrfUpdated?.(data.csrfToken);
+      } else if (data && data.type === 'AGY_OPEN_CASCADE') {
+        let cascadeId = typeof data.cascadeId === 'string' ? data.cascadeId : '';
+        if (!cascadeId && data.url) {
+          try {
+            const target = new URL(data.url, location.origin);
+            const m = target.pathname.match(/^\/c\/([^/?#]+)/);
+            if (m) {
+              try { cascadeId = decodeURIComponent(m[1]); } catch { cascadeId = m[1]; }
+            }
+          } catch {}
+        }
+        prepareNotificationCascade?.(cascadeId);
+        dispatchCascadeOpen(cascadeId, data.url);
+      }
+    });
   }
 
   if (document.readyState === 'loading') {

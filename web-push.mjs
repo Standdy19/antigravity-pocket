@@ -280,7 +280,7 @@ function isActiveWaitingStatus(sum) {
   );
 }
 
-export function createSummaryNotificationTracker(onNotify) {
+export function createSummaryNotificationTracker(onNotify, { shouldIncludeSummary = null } = {}) {
   let hasSeeded = false;
   const activeTrajectories = new Set();
   const seenWaitingSteps = new Set();
@@ -308,6 +308,7 @@ export function createSummaryNotificationTracker(onNotify) {
         hasSeeded = true;
         for (const [id, sum] of updates) {
           if (!sum || isHiddenSummary(sum)) continue;
+          if (shouldIncludeSummary && !shouldIncludeSummary(id, sum)) continue;
           if (sum.notFullyIdle) activeTrajectories.add(id);
           if (isActiveWaitingStatus(sum) && Array.isArray(sum.waitingSteps)) {
             for (const ws of sum.waitingSteps) {
@@ -322,6 +323,10 @@ export function createSummaryNotificationTracker(onNotify) {
 
       for (const [id, sum] of updates) {
         if (!sum || isHiddenSummary(sum)) continue;
+        if (shouldIncludeSummary && !shouldIncludeSummary(id, sum)) {
+          activeTrajectories.delete(id);
+          continue;
+        }
 
         if (sum.notFullyIdle) {
           activeTrajectories.add(id);
@@ -369,13 +374,15 @@ export function createSummaryNotificationTracker(onNotify) {
 
 export function createWebPushManager({
   configDir,
+  stateFileName = 'web-push.json',
   getTargetInfo,
   onNotifyPrewarm,
+  shouldIncludeSummary = null,
   fetchImpl = globalThis.fetch,
   log = console.log,
   warn = console.warn,
 } = {}) {
-  const statePath = path.join(configDir, 'web-push.json');
+  const statePath = path.join(configDir, stateFileName);
   let state = { vapid: null, subscriptions: [] };
 
   const loadState = () => {
@@ -413,16 +420,19 @@ export function createWebPushManager({
   let reconnectTimer = null;
   let reconnectAttempt = 0;
 
-  const tracker = createSummaryNotificationTracker((eventPayload) => {
-    if (disposed) return;
-    if (eventPayload?.cascadeId && typeof onNotifyPrewarm === 'function') {
-      Promise.resolve(onNotifyPrewarm(eventPayload.cascadeId)).catch(() => {});
-    }
-    if (state.subscriptions.length === 0) return;
-    void broadcast(eventPayload).catch((err) => {
-      warn?.(`[web-push] broadcast error: ${err?.message || err}`);
-    });
-  });
+  const tracker = createSummaryNotificationTracker(
+    (eventPayload) => {
+      if (disposed) return;
+      if (eventPayload?.cascadeId && typeof onNotifyPrewarm === 'function') {
+        Promise.resolve(onNotifyPrewarm(eventPayload.cascadeId)).catch(() => {});
+      }
+      if (state.subscriptions.length === 0) return;
+      void broadcast(eventPayload).catch((err) => {
+        warn?.(`[web-push] broadcast error: ${err?.message || err}`);
+      });
+    },
+    { shouldIncludeSummary },
+  );
 
   const clearReconnectTimer = () => {
     if (reconnectTimer) {

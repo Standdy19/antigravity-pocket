@@ -1,0 +1,5 @@
+# 副设备 / 项目隔离中继（端口 8422）绑定的电脑端 Antigravity 项目名称（或项目 UUID）
+# 使用方式：复制本文件为 phone-b-project.txt，将下面一行改为你的实际项目名后重启 8422 中继即可。
+# Target Antigravity Project name (or UUID) for the isolated secondary relay (port 8422).
+# Copy this file to phone-b-project.txt and replace the line below with your actual project name.
+MySharedProject

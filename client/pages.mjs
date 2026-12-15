@@ -74,7 +74,12 @@ export function renderSetupHtml(bindIp, port) {
     <a class="btn sec" href="/push">管理推送设备与测试</a>
   </div>
   <div class="card">
-    <strong>3. 直接进入工作台</strong>
+    <strong>3. 项目大文件收发（不限数量与大小）</strong>
+    <p>突破对话附件限制，批量上传原图、PDF、Word、Excel、压缩包到项目目录，或把电脑上生成的文件下载回手机：</p>
+    <a class="btn sec" href="/files">打开项目文件收发</a>
+  </div>
+  <div class="card">
+    <strong>4. 直接进入工作台</strong>
     <p>如果已经在当前设备信任过根证书，可以直接进入：</p>
     <a class="btn sec" href="/">打开 Antigravity</a>
   </div>
@@ -417,6 +422,537 @@ export function renderPushHtml() {
 
     refreshStatus().catch((err) => {
       msgEl.textContent = '加载失败: ' + (err?.message || err);
+    });
+  </script>
+</body>
+</html>`;
+}
+
+export function renderFilesHtml() {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Antigravity 项目文件收发</title>
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/relay-icon-192.png" />
+  <style>
+    :root { color-scheme: dark light; }
+    body {
+      margin: 0;
+      padding:
+        calc(18px + env(safe-area-inset-top, 0px))
+        calc(16px + env(safe-area-inset-right, 0px))
+        calc(28px + env(safe-area-inset-bottom, 0px))
+        calc(16px + env(safe-area-inset-left, 0px));
+      background: #0b0b0f; color: #e4e4e7;
+      font: 15px/1.55 system-ui, -apple-system, sans-serif;
+      max-width: 680px; margin-inline: auto;
+      box-sizing: border-box;
+    }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+    h1 { font-size: 19px; margin: 0; color: #fff; }
+    .card {
+      background: #14141c; border: 1px solid #27273a;
+      border-radius: 14px; padding: 14px; margin-bottom: 12px;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button, a.btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 9px 13px; border-radius: 10px; border: 0; cursor: pointer;
+      font: 600 14px/1.2 system-ui, -apple-system, sans-serif;
+      background: #7aa2f7; color: #0b0b0f; text-decoration: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    button.sec, a.btn.sec { background: #27273a; color: #e4e4e7; }
+    button.sm, a.btn.sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    button.danger { background: #5a222b; color: #fecdd3; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    select {
+      width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 10px;
+      border: 1px solid #303048; background: #0f0f16; color: #fff; font-size: 15px;
+      margin-top: 6px;
+    }
+    .muted { color: #a1a1aa; font-size: 12.5px; }
+    .pathbar {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; color: #a1a1aa; word-break: break-all; margin-top: 6px;
+    }
+    .progress-wrap {
+      margin-top: 10px; background: #0f0f16; border: 1px solid #27273a;
+      border-radius: 10px; padding: 10px; display: none;
+    }
+    .bar-bg { height: 7px; border-radius: 999px; background: #27273a; overflow: hidden; margin-top: 6px; }
+    .bar-fg { height: 100%; width: 0%; background: #7aa2f7; transition: width 120ms linear; }
+    .result-box {
+      margin-top: 10px; padding: 10px; border-radius: 10px;
+      background: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.35);
+      display: none; font-size: 13px;
+    }
+    .entry {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 0; border-top: 1px solid #232334;
+    }
+    .entry:first-child { border-top: 0; padding-top: 4px; }
+    .entry-main { min-width: 0; flex: 1; }
+    .entry-name {
+      font-weight: 600; font-size: 14px; word-break: break-all;
+      color: #fff; cursor: pointer;
+    }
+    .entry-meta { color: #a1a1aa; font-size: 12px; margin-top: 2px; }
+    .entry-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; }
+    .crumbs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+    .crumb {
+      background: #222232; color: #e4e4e7; border: 0; border-radius: 7px;
+      padding: 4px 8px; font-size: 12px; cursor: pointer;
+    }
+    .toast {
+      position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+      transform: translateX(-50%); background: #1e293b; color: #fff;
+      padding: 8px 14px; border-radius: 999px; font-size: 13px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4); opacity: 0; pointer-events: none;
+      transition: opacity 180ms ease; z-index: 999;
+    }
+    .toast.show { opacity: 1; }
+    @media (prefers-color-scheme: light) {
+      body { background: #f8fafc; color: #18181b; }
+      h1, .entry-name { color: #09090b; }
+      .card { background: #ffffff; border-color: #e4e4e7; }
+      button.sec, a.btn.sec, .crumb { background: #e4e4e7; color: #18181b; }
+      select, .progress-wrap { background: #f8fafc; color: #18181b; border-color: #d4d4d8; }
+      .muted, .pathbar, .entry-meta { color: #52525b; }
+      .entry { border-top-color: #e4e4e7; }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>项目文件收发</h1>
+    <a class="btn sec sm" href="/">← 返回对话</a>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+      <strong>目标项目目录</strong>
+      <span id="scope-pill" class="muted"></span>
+    </div>
+    <select id="root-select" style="display:none"></select>
+    <div id="root-single" style="margin-top:6px;font-weight:600;display:none"></div>
+    <div id="full-dir" class="pathbar">加载中…</div>
+  </div>
+
+  <div class="card">
+    <strong>批量 / 大文件上传（不限数量，单文件最高 500MB）</strong>
+    <p class="muted" style="margin:4px 0 10px">直传到电脑项目目录，突破对话附件限制；传完一键复制路径发给 Agent 即可直接读取。</p>
+    <div class="row">
+      <button id="btn-pick-media" type="button">选照片 / 视频（多选）</button>
+      <button id="btn-pick-files" type="button" class="sec">选文档 / 大文件（多选）</button>
+    </div>
+    <label class="muted" style="display:flex;align-items:center;gap:6px;margin-top:10px;cursor:pointer">
+      <input id="chk-cur-dir" type="checkbox" />
+      <span>上传到下方当前浏览目录（不勾选则自动归档到 uploads/今天日期/）</span>
+    </label>
+    <input id="inp-media" type="file" accept="image/*,video/*" multiple style="display:none" />
+    <input id="inp-files" type="file" multiple style="display:none" />
+
+    <div id="progress-wrap" class="progress-wrap">
+      <div id="progress-text" style="font-size:13px;font-weight:600">准备上传…</div>
+      <div class="bar-bg"><div id="progress-bar" class="bar-fg"></div></div>
+    </div>
+
+    <div id="result-box" class="result-box">
+      <div id="result-summary" style="font-weight:600;margin-bottom:8px"></div>
+      <div class="row">
+        <button id="btn-copy-prompt" type="button" class="sm">复制给 Agent 的指令</button>
+        <a class="btn sec sm" href="/">回对话粘贴发送</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <strong>项目文件浏览与下载</strong>
+      <div class="row">
+        <button id="btn-mkdir" type="button" class="sec sm">+ 新建目录</button>
+        <button id="btn-refresh" type="button" class="sec sm">刷新</button>
+      </div>
+    </div>
+    <div id="crumbs" class="crumbs"></div>
+    <div id="file-list" style="margin-top:8px" class="muted">加载中…</div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const STORAGE_ROOT_KEY = 'agy_relay_files_root_v1';
+    const rootSelect = document.getElementById('root-select');
+    const rootSingle = document.getElementById('root-single');
+    const scopePill = document.getElementById('scope-pill');
+    const fullDirEl = document.getElementById('full-dir');
+    const chkCurDir = document.getElementById('chk-cur-dir');
+    const inpMedia = document.getElementById('inp-media');
+    const inpFiles = document.getElementById('inp-files');
+    const progressWrap = document.getElementById('progress-wrap');
+    const progressText = document.getElementById('progress-text');
+    const progressBar = document.getElementById('progress-bar');
+    const resultBox = document.getElementById('result-box');
+    const resultSummary = document.getElementById('result-summary');
+    const btnCopyPrompt = document.getElementById('btn-copy-prompt');
+    const crumbsEl = document.getElementById('crumbs');
+    const fileListEl = document.getElementById('file-list');
+    const toastEl = document.getElementById('toast');
+
+    let roots = [];
+    let currentRootId = '';
+    let currentPath = '';
+    let lastUploadedPrompt = '';
+    let toastTimer = 0;
+
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add('show');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+    }
+
+    function fmtSize(n) {
+      if (!Number.isFinite(n) || n < 0) return '';
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+      if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+      return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    }
+
+    function fmtTime(ms) {
+      if (!ms) return '';
+      const d = new Date(ms);
+      const pad = (x) => String(x).padStart(2, '0');
+      return (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          showToast('已复制到剪贴板');
+          return true;
+        }
+      } catch {}
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        showToast('已复制到剪贴板');
+        return true;
+      } catch {
+        showToast('复制失败，请手动复制');
+        return false;
+      }
+    }
+
+    function buildPromptForUploads(uploaded) {
+      if (!uploaded.length) return '';
+      if (uploaded.length === 1) {
+        const f = uploaded[0];
+        return '我已上传文件到项目目录：' + f.fullPath + '（相对路径 ' + f.relPath + '），请查看并处理。';
+      }
+      const firstDir = uploaded[0].relPath.includes('/')
+        ? uploaded[0].relPath.slice(0, uploaded[0].relPath.lastIndexOf('/'))
+        : '';
+      const lines = uploaded.slice(0, 20).map((f) => '- ' + f.relPath);
+      if (uploaded.length > 20) lines.push('- ... 等共 ' + uploaded.length + ' 个文件');
+      return '我已批量上传 ' + uploaded.length + ' 个文件到项目目录' + (firstDir ? '（' + firstDir + '/）' : '') + '：\\n' + lines.join('\\n') + '\\n请查看并处理。';
+    }
+
+    function uploadSingleFile(file, targetDir, onProgress) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const url =
+          '/relay-files/upload?root=' + encodeURIComponent(currentRootId) +
+          '&dir=' + encodeURIComponent(targetDir) +
+          '&filename=' + encodeURIComponent(file.name || 'file');
+        xhr.open('POST', url, true);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) onProgress(ev.loaded / ev.total);
+        };
+        xhr.onload = () => {
+          try {
+            const data = JSON.parse(xhr.responseText || '{}');
+            if (xhr.status >= 200 && xhr.status < 300 && data.ok) resolve(data.file);
+            else reject(new Error(data.error || 'HTTP ' + xhr.status));
+          } catch {
+            reject(new Error('HTTP ' + xhr.status));
+          }
+        };
+        xhr.onerror = () => reject(new Error('网络中断'));
+        xhr.onabort = () => reject(new Error('已取消'));
+        xhr.send(file);
+      });
+    }
+
+    async function handleSelectedFiles(fileList) {
+      const list = Array.from(fileList || []);
+      if (!list.length || !currentRootId) return;
+      const targetDir = chkCurDir.checked ? currentPath : 'auto';
+      progressWrap.style.display = 'block';
+      resultBox.style.display = 'none';
+      const uploaded = [];
+      const failed = [];
+
+      for (let i = 0; i < list.length; i++) {
+        const f = list[i];
+        progressText.textContent = '上传中 (' + (i + 1) + '/' + list.length + ')：' + f.name;
+        progressBar.style.width = Math.round((i / list.length) * 100) + '%';
+        try {
+          const saved = await uploadSingleFile(f, targetDir, (ratio) => {
+            const overall = ((i + ratio) / list.length) * 100;
+            progressBar.style.width = Math.round(overall) + '%';
+          });
+          uploaded.push(saved);
+        } catch (err) {
+          failed.push(f.name + ': ' + (err?.message || err));
+        }
+      }
+
+      progressBar.style.width = '100%';
+      progressText.textContent = '上传结束：成功 ' + uploaded.length + ' 个' + (failed.length ? '，失败 ' + failed.length + ' 个' : '');
+      if (uploaded.length > 0) {
+        lastUploadedPrompt = buildPromptForUploads(uploaded);
+        resultSummary.textContent =
+          '已上传 ' + uploaded.length + ' 个文件到项目目录' +
+          (failed.length ? '（失败: ' + failed.join('；') + '）' : '，可直接复制路径发给 Agent。');
+        resultBox.style.display = 'block';
+      } else if (failed.length) {
+        showToast('上传失败: ' + failed[0]);
+      }
+      await loadDirectory(currentPath);
+    }
+
+    function isPreviewable(ext) {
+      return ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.pdf', '.txt', '.md', '.json', '.csv', '.log', '.mp4', '.mov'].includes(ext);
+    }
+
+    function renderCrumbs(relPath) {
+      crumbsEl.innerHTML = '';
+      const rootBtn = document.createElement('button');
+      rootBtn.type = 'button';
+      rootBtn.className = 'crumb';
+      rootBtn.textContent = '根目录';
+      rootBtn.onclick = () => loadDirectory('');
+      crumbsEl.appendChild(rootBtn);
+
+      if (!relPath) return;
+      const parts = relPath.split('/').filter(Boolean);
+      let acc = '';
+      for (const p of parts) {
+        acc = acc ? acc + '/' + p : p;
+        const target = acc;
+        const sep = document.createElement('span');
+        sep.className = 'muted';
+        sep.textContent = '/';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'crumb';
+        btn.textContent = p;
+        btn.onclick = () => loadDirectory(target);
+        crumbsEl.append(sep, btn);
+      }
+    }
+
+    async function loadDirectory(relPath) {
+      if (!currentRootId) return;
+      currentPath = relPath || '';
+      renderCrumbs(currentPath);
+      fileListEl.textContent = '加载中…';
+      try {
+        const r = await fetch(
+          '/relay-files/list?root=' + encodeURIComponent(currentRootId) + '&path=' + encodeURIComponent(currentPath),
+          { credentials: 'same-origin', cache: 'no-store' },
+        );
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'HTTP ' + r.status);
+        fullDirEl.textContent = data.fullDir || '';
+        fileListEl.innerHTML = '';
+
+        if (data.parentPath !== null) {
+          const upRow = document.createElement('div');
+          upRow.className = 'entry';
+          const main = document.createElement('div');
+          main.className = 'entry-main';
+          const name = document.createElement('div');
+          name.className = 'entry-name';
+          name.textContent = '↩ 返回上一级';
+          name.onclick = () => loadDirectory(data.parentPath);
+          main.appendChild(name);
+          upRow.appendChild(main);
+          fileListEl.appendChild(upRow);
+        }
+
+        const entries = Array.isArray(data.entries) ? data.entries : [];
+        if (entries.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'muted';
+          empty.style.padding = '12px 0';
+          empty.textContent = '当前目录暂无文件，可点击上方按钮直接上传。';
+          fileListEl.appendChild(empty);
+          return;
+        }
+
+        for (const item of entries) {
+          const row = document.createElement('div');
+          row.className = 'entry';
+
+          const main = document.createElement('div');
+          main.className = 'entry-main';
+          const name = document.createElement('div');
+          name.className = 'entry-name';
+          name.textContent = (item.isDir ? '📁 ' : '📄 ') + item.name;
+          const meta = document.createElement('div');
+          meta.className = 'entry-meta';
+          meta.textContent = item.isDir ? ('文件夹 · ' + fmtTime(item.mtimeMs)) : (fmtSize(item.size) + ' · ' + fmtTime(item.mtimeMs));
+          main.append(name, meta);
+
+          const actions = document.createElement('div');
+          actions.className = 'entry-actions';
+
+          if (item.isDir) {
+            name.onclick = () => loadDirectory(item.relPath);
+            const openBtn = document.createElement('button');
+            openBtn.type = 'button';
+            openBtn.className = 'sec sm';
+            openBtn.textContent = '打开';
+            openBtn.onclick = () => loadDirectory(item.relPath);
+            actions.appendChild(openBtn);
+          } else {
+            const dlUrl =
+              '/relay-files/download?root=' + encodeURIComponent(currentRootId) +
+              '&path=' + encodeURIComponent(item.relPath);
+            name.onclick = () => { window.open(dlUrl + (isPreviewable(item.ext) ? '&inline=1' : ''), '_blank'); };
+
+            if (isPreviewable(item.ext)) {
+              const prevA = document.createElement('a');
+              prevA.className = 'btn sec sm';
+              prevA.href = dlUrl + '&inline=1';
+              prevA.target = '_blank';
+              prevA.textContent = '预览';
+              actions.appendChild(prevA);
+            }
+
+            const dlA = document.createElement('a');
+            dlA.className = 'btn sm';
+            dlA.href = dlUrl;
+            dlA.download = item.name;
+            dlA.textContent = '下载';
+            actions.appendChild(dlA);
+
+            const cpBtn = document.createElement('button');
+            cpBtn.type = 'button';
+            cpBtn.className = 'sec sm';
+            cpBtn.textContent = '复制路径';
+            cpBtn.onclick = () => copyText(item.fullPath);
+            actions.appendChild(cpBtn);
+          }
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'danger sm';
+          delBtn.textContent = '删除';
+          delBtn.onclick = async () => {
+            if (!confirm('确定删除 ' + item.name + ' ？')) return;
+            const dr = await fetch('/relay-files/delete', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ root: currentRootId, path: item.relPath }),
+            });
+            const dres = await dr.json().catch(() => ({}));
+            if (!dr.ok) showToast('删除失败: ' + (dres.error || dr.status));
+            else {
+              showToast('已删除');
+              await loadDirectory(currentPath);
+            }
+          };
+          actions.appendChild(delBtn);
+
+          row.append(main, actions);
+          fileListEl.appendChild(row);
+        }
+      } catch (err) {
+        fileListEl.textContent = '加载失败: ' + (err?.message || err);
+      }
+    }
+
+    async function init() {
+      const r = await fetch('/relay-files/roots', { credentials: 'same-origin', cache: 'no-store' });
+      const data = await r.json();
+      roots = Array.isArray(data.roots) ? data.roots : [];
+      scopePill.textContent = data.scoped ? '仅限当前绑定项目' : '全项目模式';
+      if (roots.length === 0) {
+        fullDirEl.textContent = '暂无可用项目目录（请先在电脑端确认项目已创建）';
+        fileListEl.textContent = '';
+        return;
+      }
+      let savedRoot = '';
+      try { savedRoot = localStorage.getItem(STORAGE_ROOT_KEY) || ''; } catch {}
+      currentRootId = roots.some((x) => x.id === savedRoot) ? savedRoot : roots[0].id;
+
+      if (roots.length === 1) {
+        rootSingle.style.display = 'block';
+        rootSingle.textContent = roots[0].name;
+        rootSelect.style.display = 'none';
+      } else {
+        rootSelect.style.display = 'block';
+        rootSingle.style.display = 'none';
+        rootSelect.innerHTML = '';
+        for (const item of roots) {
+          const opt = document.createElement('option');
+          opt.value = item.id;
+          opt.textContent = item.name + ' (' + item.dir + ')';
+          rootSelect.appendChild(opt);
+        }
+        rootSelect.value = currentRootId;
+      }
+      await loadDirectory('');
+    }
+
+    rootSelect.addEventListener('change', () => {
+      currentRootId = rootSelect.value;
+      try { localStorage.setItem(STORAGE_ROOT_KEY, currentRootId); } catch {}
+      loadDirectory('');
+    });
+    document.getElementById('btn-pick-media').addEventListener('click', () => { inpMedia.value = ''; inpMedia.click(); });
+    document.getElementById('btn-pick-files').addEventListener('click', () => { inpFiles.value = ''; inpFiles.click(); });
+    inpMedia.addEventListener('change', () => handleSelectedFiles(inpMedia.files));
+    inpFiles.addEventListener('change', () => handleSelectedFiles(inpFiles.files));
+    btnCopyPrompt.addEventListener('click', () => { if (lastUploadedPrompt) copyText(lastUploadedPrompt); });
+    document.getElementById('btn-refresh').addEventListener('click', () => loadDirectory(currentPath));
+    document.getElementById('btn-mkdir').addEventListener('click', async () => {
+      const name = prompt('请输入新文件夹名称：');
+      if (!name || !name.trim()) return;
+      const r = await fetch('/relay-files/mkdir', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ root: currentRootId, path: currentPath, name: name.trim() }),
+      });
+      const res = await r.json().catch(() => ({}));
+      if (!r.ok) showToast('创建失败: ' + (res.error || r.status));
+      else {
+        showToast('已创建文件夹');
+        await loadDirectory(currentPath);
+      }
+    });
+
+    init().catch((err) => {
+      fullDirEl.textContent = '初始化失败: ' + (err?.message || err);
     });
   </script>
 </body>

@@ -13,6 +13,7 @@ import zlib from 'node:zlib';
 import {
   CACHEABLE_PATHS,
   CONFIG_DIR,
+  CONTEXT_GUID_RE,
   MAX_HTML_BUFFER_BYTES,
   STATIC_CACHE_TTL_MS,
   TCP_KEEPALIVE_MS,
@@ -28,7 +29,14 @@ import {
 } from './lib/cli-tls.mjs';
 import { createContextBridgeLoader } from './lib/context-bridge.mjs';
 import { createConvoSnapshotCache } from './lib/convo-snapshot.mjs';
-import { injectCsrfToken, injectMobileHead, isHtmlCandidatePath, isSpaShellHtml, shouldPatchSpaHtml } from './lib/html-patch.mjs';
+import {
+  injectCsrfToken,
+  injectMobileHead,
+  injectScopeConfig,
+  isHtmlCandidatePath,
+  isSpaShellHtml,
+  shouldPatchSpaHtml,
+} from './lib/html-patch.mjs';
 import {
   appendSetCookie,
   applyCorsAndLocation,
@@ -39,6 +47,9 @@ import {
   rewriteLocalHtml,
 } from './lib/local-proxy.mjs';
 import { createLocalRouteHandler } from './lib/local-routes.mjs';
+import { createMobileApiHandler } from './lib/mobile-api.mjs';
+import { createProjectFilesManager } from './lib/project-files.mjs';
+import { createProjectScope, extractRpcMethodName } from './lib/project-scope.mjs';
 import {
   acceptsEncodingToken,
   brotliDecompressAsync,
@@ -55,11 +66,17 @@ import { createUpstreamManager } from './lib/upstream-h2.mjs';
 import { createFastUsageReader } from './lib/usage-reader.mjs';
 import { attachUpgradeHandler } from './lib/ws-upgrade.mjs';
 import {
+  FILE_SHEET_JS,
   ICON_192,
   ICON_512,
   MANIFEST_JSON,
+  MOBILE_APP_CSS,
+  MOBILE_APP_JS,
   MOBILE_CSS,
   MOBILE_JS,
+  renderFilesHtml,
+  renderMobileAppHtml,
+  renderMobileManifest,
   renderPushHtml,
   renderSetupHtml,
   SW_JS,
@@ -70,10 +87,13 @@ export {
   buildH2UpstreamHeaders,
   createAuth,
   createFastUsageReader,
+  createProjectFilesManager,
+  createProjectScope,
   createStaticAssetEntry,
   etagVersionTag,
   injectCsrfToken,
   injectMobileHead,
+  injectScopeConfig,
   matchesIfNoneMatch,
   parseArgs,
   parseLocalProxyTarget,
@@ -100,6 +120,242 @@ function sendPlainError(res, status, message) {
   }
 }
 
+function sendScopedJson(res, status, payload, cookieOpt = {}) {
+  if (res.headersSent || res.destroyed) return;
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': String(body.length),
+    ...cookieOpt,
+  });
+  res.end(body);
+}
+
+function readRequestBuffer(req, maxBytes = 16 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        reject(new Error('Request body exceeds limit'));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total)));
+    req.on('error', reject);
+  });
+}
+
+function decodeConnectFirstJsonFrame(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 5) return null;
+  const flags = buf[0];
+  const len = buf.readUInt32BE(1);
+  if (buf.length < 5 + len || (flags & 0x02)) return null;
+  try {
+    let body = buf.subarray(5, 5 + len);
+    if (flags & 0x01) body = zlib.gunzipSync(body);
+    return JSON.parse(body.toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+const SCOPED_HTTP_UNARY_FILTER_METHODS = new Set([
+  'ListProjects',
+  'ReadProject',
+  'GetAllCascadeTrajectories',
+  'ListConversations',
+  'StartCascade',
+  'CreateConversation',
+]);
+
+const SCOPED_HTTP_STREAM_FILTER_METHODS = new Set([
+  'JetboxSubscribeToSummaries',
+  'ProjectUpdatesStream',
+]);
+
+async function handleScopedHttpRpc(req, res, { pathname, authResult, projectScope, upstream, opts }) {
+  const cookieOpt = authResult.setCookie ? { 'set-cookie': authResult.setCookie } : {};
+  const rpcMethod = extractRpcMethodName(pathname);
+
+  if (projectScope.isBlockedProjectMutation(rpcMethod)) {
+    sendScopedJson(
+      res,
+      403,
+      { code: 'permission_denied', message: 'Project management is disabled on this scoped relay.' },
+      cookieOpt,
+    );
+    return true;
+  }
+
+  const reqContentType = String(req.headers['content-type'] || '').toLowerCase();
+  const isConnectFramed = reqContentType.includes('application/connect+json');
+  const needsReqInspect =
+    rpcMethod === 'ReadProject' ||
+    rpcMethod === 'ListConversations' ||
+    rpcMethod === 'StartCascade' ||
+    rpcMethod === 'CreateConversation' ||
+    projectScope.isConversationMethod(rpcMethod);
+  const needsUnaryRespFilter = !isConnectFramed && SCOPED_HTTP_UNARY_FILTER_METHODS.has(rpcMethod);
+  const needsStreamRespFilter = SCOPED_HTTP_STREAM_FILTER_METHODS.has(rpcMethod);
+
+  if (!needsReqInspect && !needsUnaryRespFilter && !needsStreamRespFilter) {
+    return false;
+  }
+
+  let bodyBuf = null;
+  if (needsReqInspect) {
+    try {
+      bodyBuf = await readRequestBuffer(req, 32 * 1024 * 1024);
+    } catch {
+      sendScopedJson(res, 413, { code: 'resource_exhausted', message: 'Request body too large' }, cookieOpt);
+      return true;
+    }
+
+    let parsedPayload = null;
+    if (isConnectFramed) {
+      parsedPayload = decodeConnectFirstJsonFrame(bodyBuf);
+    } else if (bodyBuf.length > 0) {
+      try {
+        parsedPayload = JSON.parse(bodyBuf.toString('utf8'));
+      } catch {
+        parsedPayload = null;
+      }
+    } else {
+      parsedPayload = {};
+    }
+
+    if (parsedPayload !== null) {
+      const check = await projectScope.inspectHttpRpcPayload(rpcMethod, parsedPayload);
+      if (check.action === 'block' || check.action === 'reply') {
+        sendScopedJson(res, check.status, check.body, cookieOpt);
+        return true;
+      }
+      if (check.rewritten) {
+        const nextJson = Buffer.from(JSON.stringify(check.payload), 'utf8');
+        if (isConnectFramed) {
+          const framed = Buffer.allocUnsafe(5 + nextJson.length);
+          framed[0] = 0;
+          framed.writeUInt32BE(nextJson.length, 1);
+          nextJson.copy(framed, 5);
+          bodyBuf = framed;
+        } else {
+          bodyBuf = nextJson;
+        }
+      }
+    }
+  }
+
+  const info = await upstream.getTargetInfo(false);
+  const portToUse = opts.targetPort > 0 ? opts.targetPort : info.port;
+  if (!portToUse) {
+    sendPlainError(res, 503, 'No active Antigravity language_server found. Start Antigravity first.');
+    return true;
+  }
+
+  const clientOrigin = req.headers.origin;
+  const clientHost = req.headers[':authority'] || req.headers.host;
+  const upHeaders = buildH2UpstreamHeaders(req, portToUse, {
+    forceIdentity: true,
+    stripConditional: false,
+    csrfToken: info.csrfToken || '',
+  });
+  if (bodyBuf !== null) {
+    upHeaders['content-length'] = String(bodyBuf.length);
+  }
+  if (needsStreamRespFilter) {
+    delete upHeaders['connect-accept-encoding'];
+  }
+
+  let client;
+  let upStream;
+  try {
+    client = upstream.getH2Client(portToUse);
+    upStream = client.request(upHeaders);
+  } catch (err) {
+    sendPlainError(res, 502, `Upstream error: ${err.message}`);
+    return true;
+  }
+
+  const onResClose = () => {
+    if (!res.writableEnded && !upStream.closed && !upStream.destroyed) {
+      upStream.close(http2.constants.NGHTTP2_CANCEL);
+    }
+  };
+  res.on('close', onResClose);
+
+  upStream.on('error', (err) => {
+    res.removeListener('close', onResClose);
+    sendPlainError(res, 502, `Upstream error: ${err?.message || 'Upstream error'}`);
+  });
+
+  upStream.on('close', () => {
+    res.removeListener('close', onResClose);
+  });
+
+  upStream.on('response', (headers) => {
+    const status = Number(headers[':status'] || 502);
+    const respHeaders = cleanUpstreamHeaders(headers);
+    applyCorsAndLocation(respHeaders, clientOrigin, clientHost, portToUse);
+    appendSetCookie(respHeaders, authResult.setCookie);
+
+    if (needsStreamRespFilter && status === 200) {
+      delete respHeaders['content-length'];
+      delete respHeaders['content-encoding'];
+      delete respHeaders['connect-content-encoding'];
+      delete respHeaders.etag;
+      res.writeHead(status, respHeaders);
+      const transform = projectScope.createScopedConnectStreamTransform(rpcMethod);
+      transform.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
+      upStream.pipe(transform).pipe(res);
+      return;
+    }
+
+    if (needsUnaryRespFilter && status === 200) {
+      const respChunks = [];
+      upStream.on('data', (c) => respChunks.push(c));
+      upStream.on('end', async () => {
+        if (res.destroyed || res.writableEnded) return;
+        try {
+          let buf = Buffer.concat(respChunks);
+          const enc = String(respHeaders['content-encoding'] || '').toLowerCase();
+          if (enc === 'gzip') buf = await gunzipAsync(buf);
+          else if (enc === 'br') buf = await brotliDecompressAsync(buf);
+          else if (enc === 'deflate') buf = await inflateAsync(buf);
+          delete respHeaders['content-encoding'];
+          delete respHeaders.etag;
+          const parsed = JSON.parse(buf.toString('utf8'));
+          const filtered = await projectScope.filterHttpRpcResponse(rpcMethod, parsed);
+          const out = Buffer.from(JSON.stringify(filtered), 'utf8');
+          respHeaders['content-length'] = String(out.length);
+          res.writeHead(status, respHeaders);
+          res.end(out);
+        } catch {
+          if (!res.destroyed) res.destroy();
+        }
+      });
+      return;
+    }
+
+    res.writeHead(status, respHeaders);
+    upStream.pipe(res);
+  });
+
+  if (bodyBuf !== null) {
+    upStream.end(bodyBuf);
+  } else if (req.readableEnded) {
+    upStream.end();
+  } else {
+    req.pipe(upStream);
+  }
+  return true;
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2), process.env);
   if (opts.help) {
@@ -113,65 +369,132 @@ async function main() {
   let activePort = opts.port;
   const setupHtml = renderSetupHtml(bindIp, opts.port);
   const pushHtml = renderPushHtml();
+  const filesHtml = renderFilesHtml();
   const startupLastModified = new Date().toUTCString();
 
-  const [setupEntry, pushEntry, manifestEntry, icon192Entry, icon512Entry, mobileCssEntry, mobileJsEntry, swJsEntry, caCertEntry] =
-    await Promise.all([
-      createStaticAssetEntry(setupHtml, 'text/html; charset=utf-8', {}, { lastModified: startupLastModified }),
-      createStaticAssetEntry(pushHtml, 'text/html; charset=utf-8', {}, { lastModified: startupLastModified }),
-      createStaticAssetEntry(
-        MANIFEST_JSON,
-        'application/manifest+json; charset=utf-8',
-        { 'cache-control': 'public, max-age=86400, stale-while-revalidate=604800' },
-        { lastModified: startupLastModified },
-      ),
-      createStaticAssetEntry(
-        ICON_192,
-        'image/png',
-        { 'cache-control': 'public, max-age=86400, stale-while-revalidate=604800' },
-        { compress: false, lastModified: startupLastModified },
-      ),
-      createStaticAssetEntry(
-        ICON_512,
-        'image/png',
-        { 'cache-control': 'public, max-age=86400, stale-while-revalidate=604800' },
-        { compress: false, lastModified: startupLastModified },
-      ),
-      createStaticAssetEntry(MOBILE_CSS, 'text/css; charset=utf-8', {}, { lastModified: startupLastModified }),
-      createStaticAssetEntry(MOBILE_JS, 'application/javascript; charset=utf-8', {}, { lastModified: startupLastModified }),
-      createStaticAssetEntry(
-        SW_JS,
-        'application/javascript; charset=utf-8',
-        { 'service-worker-allowed': '/' },
-        { lastModified: startupLastModified },
-      ),
-      createStaticAssetEntry(
-        tlsCreds.caCert,
-        'application/x-x509-ca-cert',
-        { 'content-disposition': 'attachment; filename="agy-relay-ca.crt"' },
-        { compress: false, lastModified: startupLastModified },
-      ),
-    ]);
+  const [
+    setupEntry,
+    pushEntry,
+    filesEntry,
+    manifestEntry,
+    icon192Entry,
+    icon512Entry,
+    mobileCssEntry,
+    mobileJsEntry,
+    fileSheetJsEntry,
+    mobileAppCssEntry,
+    mobileAppJsEntry,
+    mobileAppManifestEntry,
+    swJsEntry,
+    caCertEntry,
+  ] = await Promise.all([
+    createStaticAssetEntry(setupHtml, 'text/html; charset=utf-8', {}, { lastModified: startupLastModified }),
+    createStaticAssetEntry(pushHtml, 'text/html; charset=utf-8', {}, { lastModified: startupLastModified }),
+    createStaticAssetEntry(filesHtml, 'text/html; charset=utf-8', {}, { lastModified: startupLastModified }),
+    createStaticAssetEntry(
+      MANIFEST_JSON,
+      'application/manifest+json; charset=utf-8',
+      { 'cache-control': 'public, max-age=86400, stale-while-revalidate=604800' },
+      { lastModified: startupLastModified },
+    ),
+    createStaticAssetEntry(
+      ICON_192,
+      'image/png',
+      { 'cache-control': 'public, max-age=86400, stale-while-revalidate=604800' },
+      { compress: false, lastModified: startupLastModified },
+    ),
+    createStaticAssetEntry(
+      ICON_512,
+      'image/png',
+      { 'cache-control': 'public, max-age=86400, stale-while-revalidate=604800' },
+      { compress: false, lastModified: startupLastModified },
+    ),
+    createStaticAssetEntry(MOBILE_CSS, 'text/css; charset=utf-8', {}, { lastModified: startupLastModified }),
+    createStaticAssetEntry(MOBILE_JS, 'application/javascript; charset=utf-8', {}, { lastModified: startupLastModified }),
+    createStaticAssetEntry(FILE_SHEET_JS, 'application/javascript; charset=utf-8', {}, { lastModified: startupLastModified }),
+    createStaticAssetEntry(MOBILE_APP_CSS, 'text/css; charset=utf-8', {}, { lastModified: startupLastModified }),
+    createStaticAssetEntry(MOBILE_APP_JS, 'application/javascript; charset=utf-8', {}, { lastModified: startupLastModified }),
+    createStaticAssetEntry(
+      renderMobileManifest(),
+      'application/manifest+json; charset=utf-8',
+      { 'cache-control': 'public, max-age=86400, stale-while-revalidate=604800' },
+      { lastModified: startupLastModified },
+    ),
+    createStaticAssetEntry(
+      SW_JS,
+      'application/javascript; charset=utf-8',
+      { 'service-worker-allowed': '/' },
+      { lastModified: startupLastModified },
+    ),
+    createStaticAssetEntry(
+      tlsCreds.caCert,
+      'application/x-x509-ca-cert',
+      { 'content-disposition': 'attachment; filename="agy-relay-ca.crt"' },
+      { compress: false, lastModified: startupLastModified },
+    ),
+  ]);
+
+  const fileSheetVersionTag = etagVersionTag(fileSheetJsEntry.etag);
+  const fileSheetUrl = fileSheetVersionTag ? `/relay-file-sheet.js?v=${fileSheetVersionTag}` : '/relay-file-sheet.js';
+  const mobileAppCssUrl = `/m/app.css?v=${etagVersionTag(mobileAppCssEntry.etag)}`;
+  const mobileAppJsUrl = `/m/app.js?v=${etagVersionTag(mobileAppJsEntry.etag)}`;
+  const useH3Edge = Boolean(opts.http3 && fs.existsSync(opts.h3Bin));
+  if (opts.http3 && !useH3Edge) {
+    console.warn(`Warning: --http3 requested but edge binary not found at ${opts.h3Bin}; falling back to HTTP/2.`);
+  }
 
   const localStaticRoutes = new Map([
     ['/ca.crt', caCertEntry],
     ['/setup', setupEntry],
     ['/push', pushEntry],
+    ['/files', filesEntry],
     ['/manifest.webmanifest', manifestEntry],
+    ['/m/manifest.webmanifest', mobileAppManifestEntry],
+    ['/m/app.css', mobileAppCssEntry],
+    ['/m/app.js', mobileAppJsEntry],
     ['/relay-icon-192.png', icon192Entry],
     ['/relay-icon-512.png', icon512Entry],
     ['/relay-mobile.css', mobileCssEntry],
     ['/relay-mobile.js', mobileJsEntry],
+    ['/relay-file-sheet.js', fileSheetJsEntry],
     ['/sw.js', swJsEntry],
   ]);
 
   const upstream = createUpstreamManager({ opts });
+  const projectScope = opts.scopeProject
+    ? createProjectScope({
+        scopeProject: opts.scopeProject,
+        getTargetInfo: upstream.getTargetInfo,
+      })
+    : null;
+  const projectFilesManager = createProjectFilesManager({
+    projectScope,
+    getTargetInfo: upstream.getTargetInfo,
+  });
+  const mobileApiHandler = createMobileApiHandler({
+    getTargetInfo: upstream.getTargetInfo,
+    projectScope,
+  });
+  let cachedMobileShell = { key: '', entry: null };
+  const getMobileAppShellEntry = async () => {
+    const scopeInfo = projectScope ? projectScope.getPublicInfo() : null;
+    const key = scopeInfo ? `${scopeInfo.id}|${scopeInfo.name}|${scopeInfo.scopeKey}` : 'unscoped';
+    if (cachedMobileShell.entry && cachedMobileShell.key === key) {
+      return cachedMobileShell.entry;
+    }
+    const html = renderMobileAppHtml({ cssUrl: mobileAppCssUrl, jsUrl: mobileAppJsUrl, scopeInfo });
+    const entry = await createStaticAssetEntry(html, 'text/html; charset=utf-8', {}, { lastModified: startupLastModified });
+    cachedMobileShell = { key, entry };
+    return entry;
+  };
   const convoSnapshotCache = createConvoSnapshotCache({ getTargetInfo: upstream.getTargetInfo });
   const getContextBridge = createContextBridgeLoader({ getTargetInfo: upstream.getTargetInfo });
   const webPushManager = createWebPushManager({
     configDir: CONFIG_DIR,
+    stateFileName: projectScope ? `web-push-scope-${projectScope.getScopeKey()}.json` : 'web-push.json',
     getTargetInfo: upstream.getTargetInfo,
     onNotifyPrewarm: (id) => convoSnapshotCache.warm(id),
+    shouldIncludeSummary: projectScope ? (id, sum) => projectScope.isSummaryAllowed(id, sum) : null,
   });
   const proxyLocalTarget = createLocalTargetProxy({ localHttpAgent, localHttpsAgent });
   const handleLocalRoute = createLocalRouteHandler({
@@ -180,6 +503,10 @@ async function main() {
     getContextBridge,
     webPushManager,
     convoSnapshotCache,
+    projectScope,
+    projectFilesManager,
+    mobileApiHandler,
+    getMobileAppShellEntry,
   });
 
   const rootHtmlMemo = new Map();
@@ -217,6 +544,24 @@ async function main() {
         const pathname = (req.url || '/').split('?')[0];
         if (await handleLocalRoute(pathname, req, res, authResult)) {
           return;
+        }
+
+        if (projectScope) {
+          if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/c/')) {
+            const convoId = pathname.slice(3).split('/')[0];
+            if (CONTEXT_GUID_RE.test(convoId) && (await projectScope.isCascadeBlockedAsync(convoId))) {
+              const redirHeaders = { location: '/', 'cache-control': 'no-store' };
+              appendSetCookie(redirHeaders, authResult.setCookie);
+              res.writeHead(302, redirHeaders);
+              res.end();
+              return;
+            }
+          }
+          if (req.method === 'POST' && projectScope.isScopedRpcPath(pathname)) {
+            if (await handleScopedHttpRpc(req, res, { pathname, authResult, projectScope, upstream, opts })) {
+              return;
+            }
+          }
         }
 
         const localTarget = parseLocalProxyTarget(req.url, req.headers.referer, activePort);
@@ -290,7 +635,16 @@ async function main() {
 
         const assetVersions = {};
         if (isSpaMobilePatch) {
-          for (const p of ['/main.js', '/prism_bundle.js', '/jetbox.css', '/compiled_tailwind.css']) {
+          const coreAssets = ['/main.js', '/prism_bundle.js', '/jetbox.css', '/compiled_tailwind.css'];
+          const missingCore = coreAssets.filter((p) => !upstream.getCachedStatic(p));
+          if (missingCore.length > 0) {
+            await Promise.race([
+              Promise.allSettled(missingCore.map((p) => upstream.fetchStaticCoalesced(p, null, false))),
+              new Promise((resolve) => setTimeout(resolve, 450)),
+            ]);
+            if (res.destroyed || res.writableEnded) return;
+          }
+          for (const p of coreAssets) {
             const tag = etagVersionTag(upstream.getCachedStatic(p)?.etag);
             if (tag) assetVersions[p] = tag;
           }
@@ -332,7 +686,13 @@ async function main() {
           let upStream;
           try {
             client = upstream.getH2Client(portToUse);
-            upStream = client.request(buildH2UpstreamHeaders(req, portToUse, isHtmlCandidate, isHtmlCandidate));
+            upStream = client.request(
+              buildH2UpstreamHeaders(req, portToUse, {
+                forceIdentity: isHtmlCandidate,
+                stripConditional: isHtmlCandidate,
+                csrfToken: target.csrfToken || '',
+              }),
+            );
           } catch (err) {
             if (allowRetry && canRetryMethod) {
               if (client) upstream.dropH2Client(client);
@@ -398,7 +758,9 @@ async function main() {
             const wantMobilePatch = isSpaMobilePatch && status === 200 && contentType.includes('text/html');
             const wantCsrfPatch =
               isHtmlCandidate && Boolean(target.csrfToken) && status === 200 && contentType.includes('text/html');
-            const wantHtmlPatch = wantMobilePatch || wantCsrfPatch;
+            const wantScopePatch =
+              isHtmlCandidate && Boolean(projectScope) && status === 200 && contentType.includes('text/html');
+            const wantHtmlPatch = wantMobilePatch || wantCsrfPatch || wantScopePatch;
             const streamEncoding = pickEncoding(req.headers['accept-encoding'], { preferZstd: true });
             const rawLen = respHeaders['content-length'];
             const parsedLen = rawLen !== undefined ? Number(rawLen) : NaN;
@@ -502,7 +864,9 @@ async function main() {
                   delete respHeaders.etag;
 
                   const rawHash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-                  const memoKey = `${rawHash}|${wantCsrfPatch ? target.csrfToken : ''}|${wantMobilePatch ? '1' : '0'}|${wantMobilePatch ? assetVersionsKey : ''}|${encoding}`;
+                  const scopeInfo = wantScopePatch ? projectScope.getPublicInfo() : null;
+                  const scopeTag = scopeInfo ? `${scopeInfo.id}|${scopeInfo.name}|${scopeInfo.scopeKey}` : '';
+                  const memoKey = `${rawHash}|${wantCsrfPatch ? target.csrfToken : ''}|${scopeTag}|${wantMobilePatch ? '1' : '0'}|${wantMobilePatch ? assetVersionsKey : ''}|${useH3Edge ? 'h3' : 'h2'}|${fileSheetVersionTag}|${encoding}`;
                   const memoHit = rootHtmlMemo.get(memoKey);
                   if (memoHit) {
                     if (encoding !== 'identity') {
@@ -520,15 +884,21 @@ async function main() {
 
                   let html = buf.toString('utf8');
                   if (wantCsrfPatch) html = injectCsrfToken(html, target.csrfToken);
+                  if (scopeInfo) html = injectScopeConfig(html, scopeInfo);
                   const patchedSpaShell = wantMobilePatch && isSpaShellHtml(html);
                   if (patchedSpaShell) {
-                    html = injectMobileHead(html, assetVersions, { css: MOBILE_CSS, js: MOBILE_JS });
+                    html = injectMobileHead(
+                      html,
+                      assetVersions,
+                      { css: MOBILE_CSS, js: MOBILE_JS },
+                      { hasH3: useH3Edge, fileSheetUrl },
+                    );
                   }
                   const shellHash = patchedSpaShell
                     ? crypto
                         .createHash('sha256')
                         .update(
-                          `${rawHash}|${wantCsrfPatch ? target.csrfToken : ''}|${assetVersionsKey}|${mobileCssEntry.etag}|${mobileJsEntry.etag}`,
+                          `${rawHash}|${wantCsrfPatch ? target.csrfToken : ''}|${scopeTag}|${assetVersionsKey}|${mobileCssEntry.etag}|${mobileJsEntry.etag}|${fileSheetJsEntry.etag}|${useH3Edge ? 'h3' : 'h2'}`,
                         )
                         .digest('hex')
                         .slice(0, 16)
@@ -630,18 +1000,15 @@ async function main() {
     opts,
     getActivePort: () => activePort,
     getTargetPort: upstream.getTargetPort,
+    getTargetInfo: upstream.getTargetInfo,
     invalidateTargetCache: upstream.invalidateTargetCache,
+    projectScope,
   });
 
   server.on('error', (err) => {
     console.error(`Relay server error: ${err.message}`);
     process.exit(1);
   });
-
-  const useH3Edge = Boolean(opts.http3 && fs.existsSync(opts.h3Bin));
-  if (opts.http3 && !useH3Edge) {
-    console.warn(`Warning: --http3 requested but edge binary not found at ${opts.h3Bin}; falling back to HTTP/2.`);
-  }
 
   let h3Proc = null;
   let shuttingDown = false;
@@ -757,6 +1124,16 @@ async function main() {
         console.log(opts.pass ? 'Basic Auth Pass: <configured via env/flag>' : `Basic Auth Pass: ${auth.password}`);
       } else {
         console.log('WARNING: Authentication is DISABLED (--no-auth, EasyTier bind only).');
+      }
+      if (projectScope) {
+        const resolvedId = await projectScope.ensureResolved(true);
+        await projectScope.ensureSeeded();
+        const info = projectScope.getPublicInfo();
+        console.log(
+          resolvedId
+            ? `Project Scope Isolation ACTIVE: "${info.name}" (${info.id})`
+            : `Project Scope Isolation ACTIVE (waiting for host project "${projectScope.rawSpec}" — fail-closed until created).`,
+        );
       }
       setTimeout(upstream.prewarmStaticCache, 300).unref();
       setTimeout(() => {

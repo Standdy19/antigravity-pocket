@@ -23,6 +23,7 @@
   let prewarmStandbyControlSocket = null;
   let prepareNotificationCascade = null;
   let wakeControlBackoff = null;
+  let onRelayCsrfUpdated = null;
   if (
     window === window.top &&
     typeof window.WebSocket === 'function' &&
@@ -33,7 +34,12 @@
     const nativeClearTimeout = window.clearTimeout.bind(window);
     const earlyWsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/connect-websocket';
     const wtUrl = 'https://' + location.host + '/wt-websocket';
+    const serverHasH3 =
+      typeof window.__AGY_RELAY_CFG__ === 'object' && window.__AGY_RELAY_CFG__ !== null
+        ? window.__AGY_RELAY_CFG__.hasH3 !== false
+        : true;
     const canUseWT =
+      serverHasH3 &&
       location.protocol === 'https:' &&
       typeof window.WebTransport === 'function' &&
       typeof window.DecompressionStream === 'function' &&
@@ -58,9 +64,11 @@
     const CONVO_CACHE_MAX = 12;
     const CONVO_CACHE_TTL_MS = 10 * 60 * 1000;
     const convoSnapshotCache = new Map();
+    const convoHighWaterSteps = new Map();
     const activeStateStreams = new Map();
     const openStateStreams = new Map();
     const openControlStreams = new Map();
+    const liveSummaryStreams = new Map();
     const prefetchStreams = new Map();
     let preSeq = 0;
     let bootUserStatus = null;
@@ -134,14 +142,57 @@
       }
     };
 
+    const extractConvoStepMeta = (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { isEmpty: true, isFullSnapshot: false, totalSteps: null, pageBounds: null };
+      }
+      if (payload.update && typeof payload.update === 'object') {
+        const u = payload.update;
+        const su = u.mainTrajectoryUpdate?.stepsUpdate;
+        const hasTotal = su && su.totalLength !== undefined && su.totalLength !== null && Number.isFinite(Number(su.totalLength));
+        const totalSteps = hasTotal ? Number(su.totalLength) : null;
+        const stepsCount = Array.isArray(su?.steps) ? su.steps.length : 0;
+        const turnsTotal = Number.isFinite(Number(u.turnsUpdate?.totalLength)) ? Number(u.turnsUpdate.totalLength) : null;
+        const hasTurns = u.turnsUpdate !== undefined && u.turnsUpdate !== null;
+        const pageBounds = su?.pageBounds && typeof su.pageBounds === 'object' ? su.pageBounds : null;
+        const isEmpty = totalSteps === 0 || (stepsCount === 0 && !turnsTotal);
+        const isFullSnapshot = Boolean(
+          !isEmpty &&
+          su &&
+          stepsCount > 0 &&
+          (hasTurns || (totalSteps !== null && stepsCount >= Math.min(totalSteps, 50))),
+        );
+        return { isEmpty, isFullSnapshot, totalSteps, pageBounds };
+      }
+      if (Array.isArray(payload.steps)) {
+        const len = payload.steps.length;
+        return { isEmpty: len === 0, isFullSnapshot: len > 0, totalSteps: len, pageBounds: null };
+      }
+      return { isEmpty: false, isFullSnapshot: true, totalSteps: null, pageBounds: null };
+    };
+
+    const noteConvoSteps = (cascadeId, totalSteps) => {
+      if (!cascadeId || totalSteps === null || totalSteps === undefined || !Number.isFinite(totalSteps)) return;
+      const prev = convoHighWaterSteps.get(cascadeId) ?? -1;
+      if (totalSteps > prev) convoHighWaterSteps.set(cascadeId, totalSteps);
+    };
+
+    const invalidateConvoSnapshot = (cascadeId) => {
+      if (!cascadeId) return;
+      convoSnapshotCache.delete(cascadeId);
+      agyIdbCache.deleteKey('convo:' + cascadeId);
+    };
+
     const cacheConvoSnapshot = (cascadeId, payload) => {
       if (!cascadeId || !payload) return;
+      const meta = extractConvoStepMeta(payload);
+      if (meta.isEmpty || !meta.isFullSnapshot) return;
       if (convoSnapshotCache.has(cascadeId)) convoSnapshotCache.delete(cascadeId);
       else if (convoSnapshotCache.size >= CONVO_CACHE_MAX) {
         const oldestKey = convoSnapshotCache.keys().next().value;
         if (oldestKey !== undefined) convoSnapshotCache.delete(oldestKey);
       }
-      convoSnapshotCache.set(cascadeId, { payload, at: Date.now() });
+      convoSnapshotCache.set(cascadeId, { payload, at: Date.now(), totalSteps: meta.totalSteps });
       agyIdbCache.putDebounced('convo:' + cascadeId, payload, 250);
     };
 
@@ -250,6 +301,17 @@
       }
       for (const [sid, entry] of openControlStreams.entries()) {
         if (entry.sock === sock) openControlStreams.delete(sid);
+      }
+      for (const [sid, entry] of liveSummaryStreams.entries()) {
+        if (entry.sock === sock) liveSummaryStreams.delete(sid);
+      }
+    };
+
+    onRelayCsrfUpdated = () => {
+      if (bootSumState && bootSumState.ended && !bootSumState.adoptedId) {
+        if (bootSumState.timer) nativeClearTimeout(bootSumState.timer);
+        if (bootSumState.deferredTimer) nativeClearTimeout(bootSumState.deferredTimer);
+        bootSumState = null;
       }
     };
 
@@ -453,25 +515,39 @@
         if (bootSumState && bootSumState.sock === sock && raw.includes('"__agy_pre_sum"')) {
           if (bootSumState.adoptedId) {
             const targetId = bootSumState.adoptedId;
-            if (bootSumState.deferredUpdates || bootSumState.persistFrames < 32) {
-              try {
-                const parsed = JSON.parse(raw);
-                if (parsed?.streamId === '__agy_pre_sum' && parsed.type === 'data' && parsed.payload) {
-                  if (bootSumState.deferredUpdates) {
-                    if (parsed.payload.updates) {
-                      for (const k of Object.keys(parsed.payload.updates)) {
-                        delete bootSumState.deferredUpdates[k];
-                      }
-                    }
-                    if (Array.isArray(parsed.payload.deletes)) {
-                      for (const id of parsed.payload.deletes) {
-                        delete bootSumState.deferredUpdates[id];
-                      }
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed?.streamId !== '__agy_pre_sum') return true;
+              if (parsed.type === 'end') {
+                const st = bootSumState;
+                if (st.timer) nativeClearTimeout(st.timer);
+                if (st.deferredTimer) nativeClearTimeout(st.deferredTimer);
+                bootSumState = null;
+                streamAliases.delete('__agy_pre_sum');
+                reverseAliases.delete(targetId);
+                openControlStreams.delete(targetId);
+                parsed.streamId = targetId;
+                sock._dispatchDirectMessage(JSON.stringify(parsed));
+                return false;
+              }
+              if (parsed.type === 'data' && parsed.payload) {
+                if (bootSumState.deferredUpdates) {
+                  if (parsed.payload.updates) {
+                    for (const k of Object.keys(parsed.payload.updates)) {
+                      delete bootSumState.deferredUpdates[k];
                     }
                   }
-                  if (bootSumState.persistFrames < 32) {
-                    bootSumState.persistFrames++;
-                    mergeSummaryPayload(bootSumState.persistUpdates, null, parsed.payload);
+                  if (Array.isArray(parsed.payload.deletes)) {
+                    for (const id of parsed.payload.deletes) {
+                      delete bootSumState.deferredUpdates[id];
+                    }
+                  }
+                }
+                const wasFirstPostAdopt = bootSumState.persistFrames === 0 && !bootSumState.hasData;
+                if (bootSumState.persistFrames < 32) {
+                  bootSumState.persistFrames++;
+                  mergeSummaryPayload(bootSumState.persistUpdates, null, parsed.payload);
+                  if (Object.keys(bootSumState.persistUpdates).length > 0) {
                     agyIdbCache.putDebounced(
                       'boot:summaries',
                       agyIdbCache.compactSummaries(bootSumState.persistUpdates),
@@ -479,20 +555,29 @@
                     );
                   }
                 }
-              } catch {}
-            }
-            if (raw.includes('"streamId":"__agy_pre_sum"')) {
-              sock._dispatchDirectMessage(raw.replace('"streamId":"__agy_pre_sum"', '"streamId":' + JSON.stringify(targetId)));
-            } else {
-              try {
-                const parsed = JSON.parse(raw);
-                if (parsed?.streamId === '__agy_pre_sum') {
-                  parsed.streamId = targetId;
-                  sock._dispatchDirectMessage(JSON.stringify(parsed));
-                } else {
-                  return true;
+                if (
+                  wasFirstPostAdopt &&
+                  !bootSumState.deferredUpdates &&
+                  parsed.payload.updates &&
+                  Object.keys(parsed.payload.updates).length > 80
+                ) {
+                  const { immediate, deferred } = splitPrioritySummaries(parsed.payload.updates, bootCascadeId, 50);
+                  if (deferred) {
+                    const sumRef = bootSumState;
+                    sumRef.deferredUpdates = deferred;
+                    const firstPayload = { ...parsed.payload, updates: immediate };
+                    sock._dispatchDirectMessage(JSON.stringify({ streamId: targetId, type: 'data', payload: firstPayload }));
+                    scheduleDeferredSummaryChunks(sumRef, sock, targetId);
+                    return false;
+                  }
                 }
-              } catch {}
+              }
+              parsed.streamId = targetId;
+              sock._dispatchDirectMessage(JSON.stringify(parsed));
+            } catch {
+              if (raw.includes('"streamId":"__agy_pre_sum"')) {
+                sock._dispatchDirectMessage(raw.replace('"streamId":"__agy_pre_sum"', '"streamId":' + JSON.stringify(targetId)));
+              }
             }
             return false;
           }
@@ -526,16 +611,33 @@
             const info = parsed?.streamId ? prefetchStreams.get(parsed.streamId) : null;
             if (info) {
               if (info.adoptedId) {
-                if (parsed.type === 'data' && parsed.payload && !info.cached) {
-                  info.cached = true;
-                  cacheConvoSnapshot(info.cascadeId, parsed.payload);
-                  if (info.cascadeId === bootCascadeId) flushDeferredSummaries();
+                if (parsed.type === 'data' && parsed.payload) {
+                  const openEntry = openStateStreams.get(info.adoptedId);
+                  const meta = extractConvoStepMeta(parsed.payload);
+                  if (openEntry) {
+                    if (meta.totalSteps !== null && meta.totalSteps > openEntry.maxTotalSteps) {
+                      openEntry.maxTotalSteps = meta.totalSteps;
+                    }
+                    noteConvoSteps(info.cascadeId, meta.totalSteps);
+                    openEntry.lastDataAt = Date.now();
+                    if (meta.pageBounds) openEntry.pageBounds = meta.pageBounds;
+                    openEntry.hasReceivedData = true;
+                  }
+                  if (!info.cached) {
+                    info.cached = true;
+                    cacheConvoSnapshot(info.cascadeId, parsed.payload);
+                    activeStateStreams.delete(info.adoptedId);
+                    if (info.cascadeId === bootCascadeId) flushDeferredSummaries();
+                  } else {
+                    invalidateConvoSnapshot(info.cascadeId);
+                  }
                 } else if (parsed.type === 'end') {
                   prefetchStreams.delete(parsed.streamId);
                   streamAliases.delete(parsed.streamId);
                   reverseAliases.delete(info.adoptedId);
                   openStateStreams.delete(info.adoptedId);
                   openControlStreams.delete(info.adoptedId);
+                  activeStateStreams.delete(info.adoptedId);
                 }
                 parsed.streamId = info.adoptedId;
                 sock._dispatchDirectMessage(JSON.stringify(parsed));
@@ -545,10 +647,13 @@
                 info.cached = true;
                 cacheConvoSnapshot(info.cascadeId, parsed.payload);
                 if (info.cascadeId === bootCascadeId) flushDeferredSummaries();
-                for (const [sid, entry] of activeStateStreams.entries()) {
-                  if (entry.sock === sock && entry.cascadeId === info.cascadeId && !entry.captured) {
-                    entry.captured = true;
-                    sock._dispatchDirectMessage(JSON.stringify({ streamId: sid, type: 'data', payload: parsed.payload }));
+                const meta = extractConvoStepMeta(parsed.payload);
+                if (!meta.isEmpty && meta.isFullSnapshot) {
+                  for (const [sid, entry] of activeStateStreams.entries()) {
+                    if (entry.sock === sock && entry.cascadeId === info.cascadeId && entry.stdBounds && !entry.captured) {
+                      entry.captured = true;
+                      sock._dispatchDirectMessage(JSON.stringify({ streamId: sid, type: 'data', payload: parsed.payload }));
+                    }
                   }
                 }
                 cancelPrefetchEntry(info.sock, parsed.streamId);
@@ -560,20 +665,57 @@
             }
           } catch {}
         }
-        if ((activeStateStreams.size > 0 || openControlStreams.size > 0 || openStateStreams.size > 0) && raw.includes('"type":"')) {
+        if ((activeStateStreams.size > 0 || openControlStreams.size > 0 || openStateStreams.size > 0 || liveSummaryStreams.size > 0) && raw.includes('"type":"')) {
           try {
             const parsed = JSON.parse(raw);
-            if (parsed?.type === 'data') {
-              const entry = parsed.streamId ? activeStateStreams.get(parsed.streamId) : null;
-              if (entry && !entry.captured && parsed.payload) {
-                entry.captured = true;
-                cacheConvoSnapshot(entry.cascadeId, parsed.payload);
-                activeStateStreams.delete(parsed.streamId);
+            if (parsed?.type === 'data' && parsed.streamId && parsed.payload) {
+              const openEntry = openStateStreams.get(parsed.streamId);
+              if (openEntry) {
+                const meta = extractConvoStepMeta(parsed.payload);
+                if (meta.totalSteps !== null && meta.totalSteps > openEntry.maxTotalSteps) {
+                  openEntry.maxTotalSteps = meta.totalSteps;
+                }
+                noteConvoSteps(openEntry.cascadeId, meta.totalSteps);
+                openEntry.lastDataAt = Date.now();
+                if (meta.pageBounds) openEntry.pageBounds = meta.pageBounds;
+                if (!openEntry.hasReceivedData) {
+                  openEntry.hasReceivedData = true;
+                  if (openEntry.stdBounds) {
+                    cacheConvoSnapshot(openEntry.cascadeId, parsed.payload);
+                  }
+                  const activeEntry = activeStateStreams.get(parsed.streamId);
+                  if (activeEntry) {
+                    activeEntry.captured = true;
+                    activeStateStreams.delete(parsed.streamId);
+                  }
+                } else {
+                  invalidateConvoSnapshot(openEntry.cascadeId);
+                }
+              } else {
+                const entry = activeStateStreams.get(parsed.streamId);
+                if (entry && !entry.captured) {
+                  entry.captured = true;
+                  if (entry.stdBounds) cacheConvoSnapshot(entry.cascadeId, parsed.payload);
+                  activeStateStreams.delete(parsed.streamId);
+                }
+              }
+              const sumEntry = liveSummaryStreams.get(parsed.streamId);
+              if (sumEntry && sumEntry.frames < 32) {
+                sumEntry.frames++;
+                mergeSummaryPayload(sumEntry.updates, null, parsed.payload);
+                if (Object.keys(sumEntry.updates).length > 0) {
+                  agyIdbCache.putDebounced(
+                    'boot:summaries',
+                    agyIdbCache.compactSummaries(sumEntry.updates),
+                    1500,
+                  );
+                }
               }
             } else if (parsed?.type === 'end' && parsed.streamId) {
               openControlStreams.delete(parsed.streamId);
               openStateStreams.delete(parsed.streamId);
               activeStateStreams.delete(parsed.streamId);
+              liveSummaryStreams.delete(parsed.streamId);
             }
           } catch {}
         }
@@ -620,6 +762,44 @@
     };
     prewarmStandbyControlSocket = prewarmStandbySocket;
 
+    const buildReplayStartPayload = (sid, entry) => {
+      const raw = entry?.rawStart;
+      if (typeof raw !== 'string') return raw;
+      try {
+        const parsed = JSON.parse(raw);
+        let changed = false;
+        const csrf = window.__APP_CONFIG__?.csrfToken || '';
+        if (csrf && parsed?.headers && typeof parsed.headers === 'object') {
+          for (const k of Object.keys(parsed.headers)) {
+            if (k.toLowerCase() === 'x-codeium-csrf-token' || k.toLowerCase() === 'x-antigravity-csrf-token') {
+              const prev = parsed.headers[k];
+              if (Array.isArray(prev) ? prev[0] !== csrf : prev !== csrf) {
+                parsed.headers[k] = Array.isArray(prev) ? [csrf] : csrf;
+                changed = true;
+              }
+            }
+          }
+        }
+        const openState = openStateStreams.get(sid);
+        if (
+          openState?.pageBounds &&
+          typeof parsed?.procedure === 'string' &&
+          parsed.procedure.includes('StreamAgentStateUpdates') &&
+          parsed.payload &&
+          typeof parsed.payload === 'object'
+        ) {
+          parsed.payload.initialStepsPageBounds = openState.pageBounds;
+          changed = true;
+        }
+        if (changed) {
+          const next = JSON.stringify(parsed);
+          entry.rawStart = next;
+          return next;
+        }
+      } catch {}
+      return raw;
+    };
+
     const probeActiveSocket = (minIdleMs, opts = {}) => {
       const sock = activeControlSocket;
       if (!sock || sock.readyState !== 1) {
@@ -633,7 +813,7 @@
       } catch {
         return;
       }
-      const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 450;
+      const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 1500;
       probeTimer = nativeSetTimeout(() => {
         probeTimer = 0;
         if (activeControlSocket !== sock || sock.readyState !== 1) return;
@@ -641,12 +821,15 @@
           const donor = standbySocket;
           standbySocket = null;
           clearStandby(false);
+          for (const [pid, info] of prefetchStreams.entries()) {
+            if (info.sock === donor && !info.adoptedId) cancelPrefetchEntry(donor, pid);
+          }
           clearPrefetchAndAliasTracking(sock);
           if (sock._hotSwapTransport(donor)) {
             lastInboundAt = Date.now();
-            for (const entry of openControlStreams.values()) {
+            for (const [sid, entry] of openControlStreams.entries()) {
               if (entry.sock === sock) {
-                try { sock._rawSend(entry.rawStart); } catch {}
+                try { sock._rawSend(buildReplayStartPayload(sid, entry)); } catch {}
               }
             }
             return;
@@ -674,11 +857,31 @@
       if (cascadeId) {
         convoSnapshotCache.delete(cascadeId);
         agyIdbCache
-          .getConvoAsync(cascadeId, { bypassMemory: true })
-          .then((fresh) => {
-            if (!fresh) return;
+          .getConvoRecordAsync(cascadeId, { bypassMemory: true })
+          .then((rec) => {
+            if (!rec || !rec.data) return;
+            const fresh = rec.data;
+            const freshMeta = extractConvoStepMeta(fresh);
+            if (freshMeta.isEmpty || !freshMeta.isFullSnapshot) return;
+            const highWater = convoHighWaterSteps.get(cascadeId) ?? -1;
+            if (highWater >= 0 && freshMeta.totalSteps !== null && freshMeta.totalSteps < highWater) return;
             for (const [sid, entry] of openStateStreams.entries()) {
               if (entry.cascadeId === cascadeId && entry.sock?.readyState === 1) {
+                const floorSteps = Math.max(entry.maxTotalSteps, highWater);
+                if (entry.hasReceivedData) {
+                  if (floorSteps >= 0 && freshMeta.totalSteps !== null) {
+                    if (freshMeta.totalSteps < floorSteps) continue;
+                    if (freshMeta.totalSteps === floorSteps && rec.updatedAt <= entry.lastDataAt) continue;
+                  } else if (rec.updatedAt <= entry.lastDataAt) {
+                    continue;
+                  }
+                }
+                if (freshMeta.totalSteps !== null && freshMeta.totalSteps > entry.maxTotalSteps) {
+                  entry.maxTotalSteps = freshMeta.totalSteps;
+                }
+                noteConvoSteps(cascadeId, freshMeta.totalSteps);
+                entry.lastDataAt = Math.max(entry.lastDataAt || 0, rec.updatedAt || Date.now());
+                entry.hasReceivedData = true;
                 entry.sock._dispatchDirectMessage(JSON.stringify({ streamId: sid, type: 'data', payload: fresh }));
               }
             }
@@ -686,7 +889,7 @@
           .catch(() => null);
         triggerConvoPrefetch(cascadeId);
       }
-      probeActiveSocket(1500, { timeoutMs: 200, prewarmStandby: true, cascadeId });
+      probeActiveSocket(1500, { timeoutMs: 1000, prewarmStandby: true, cascadeId });
     };
 
     const trackControlSocket = (sock) => {
@@ -723,6 +926,29 @@
                   });
                 }
               } catch {}
+              if (
+                data.includes('SendUserCascadeMessage') ||
+                data.includes('StartCascade') ||
+                data.includes('RevertToCascadeStep') ||
+                data.includes('HandleCascadeUserInteraction')
+              ) {
+                const mutCid = startParsed?.payload?.cascadeId || startParsed?.payload?.conversationId || '';
+                if (mutCid) {
+                  invalidateConvoSnapshot(mutCid);
+                  if (data.includes('RevertToCascadeStep')) convoHighWaterSteps.delete(mutCid);
+                }
+              }
+              if (data.includes('AgentStatePageUpdate') && startParsed?.payload?.conversationId && startParsed?.payload?.stepPageBounds) {
+                const pgCid = startParsed.payload.conversationId;
+                const pgBounds = startParsed.payload.stepPageBounds;
+                for (const st of openStateStreams.values()) {
+                  if (st.cascadeId === pgCid && st.sock === sock) {
+                    st.pageBounds = pgBounds;
+                    st.stdBounds = !pgBounds || pgBounds.startIndex === -50;
+                  }
+                }
+                invalidateConvoSnapshot(pgCid);
+              }
               if (data.includes('/JetboxSubscribeToSummaries')) {
                 flushDeferredSummaries();
               }
@@ -779,11 +1005,13 @@
                       const { immediate, deferred } = splitPrioritySummaries(bufferedUpdates, bootCascadeId, 50);
                       const sumRef = bootSumState;
                       sumRef.deferredUpdates = deferred;
-                      agyIdbCache.putDebounced(
-                        'boot:summaries',
-                        agyIdbCache.compactSummaries(bufferedUpdates),
-                        400,
-                      );
+                      if (Object.keys(bufferedUpdates).length > 0) {
+                        agyIdbCache.putDebounced(
+                          'boot:summaries',
+                          agyIdbCache.compactSummaries(bufferedUpdates),
+                          400,
+                        );
+                      }
                       queueMicrotask(() => {
                         if (sock.readyState !== 1) return;
                         const merged = { updates: immediate };
@@ -798,7 +1026,7 @@
                       });
                     } else {
                       const idbSums = agyIdbCache.getBoot('boot:summaries');
-                      if (idbSums && idbSums.updates) {
+                      if (idbSums && idbSums.updates && Object.keys(idbSums.updates).length > 0) {
                         queueMicrotask(() => {
                           if (sock.readyState === 1) {
                             sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: idbSums }));
@@ -809,16 +1037,33 @@
                     return;
                   }
                 } catch {}
+              } else if (data.includes('/JetboxSubscribeToSummaries')) {
+                try {
+                  const parsed = startParsed || JSON.parse(data);
+                  const streamId = parsed?.streamId;
+                  if (streamId && (!parsed.payload || Object.keys(parsed.payload).length === 0)) {
+                    liveSummaryStreams.set(streamId, { sock, updates: Object.create(null), frames: 0 });
+                  }
+                } catch {}
               } else if (data.includes('StreamAgentStateUpdates')) {
                 try {
                   const parsed = startParsed || JSON.parse(data);
                   const streamId = parsed?.streamId;
                   const cascadeId = parsed?.payload?.conversationId;
                   if (streamId && cascadeId) {
-                    openStateStreams.set(streamId, { cascadeId, sock });
+                    const boundsObj = parsed?.payload?.initialStepsPageBounds || null;
+                    const boundsStart = boundsObj?.startIndex;
+                    const stdBounds = !boundsObj || boundsStart === -50;
+                    openStateStreams.set(streamId, {
+                      cascadeId,
+                      sock,
+                      stdBounds,
+                      pageBounds: boundsObj,
+                      hasReceivedData: false,
+                      maxTotalSteps: -1,
+                      lastDataAt: 0,
+                    });
                     let adoptedPreId = null;
-                    const boundsStart = parsed?.payload?.initialStepsPageBounds?.startIndex;
-                    const stdBounds = !parsed?.payload?.initialStepsPageBounds || boundsStart === -50;
                     if (stdBounds) {
                       for (const [pid, info] of prefetchStreams.entries()) {
                         if (info.sock === sock && info.cascadeId === cascadeId && !info.adoptedId) {
@@ -834,31 +1079,41 @@
                         }
                       }
                     }
-                    activeStateStreams.set(streamId, { cascadeId, captured: false, sock });
-                    const ramCached = convoSnapshotCache.get(cascadeId);
-                    const bootCached = ramCached && Date.now() - ramCached.at < CONVO_CACHE_TTL_MS
-                      ? ramCached.payload
-                      : agyIdbCache.getBoot('convo:' + cascadeId);
-                    if (bootCached) {
-                      queueMicrotask(() => {
-                        if (sock.readyState === 1 && activeStateStreams.has(streamId)) {
-                          sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: bootCached }));
-                        }
-                      });
-                    } else {
-                      agyIdbCache.getConvoAsync(cascadeId).then((idbCached) => {
-                        if (!idbCached || sock.readyState !== 1) return;
-                        const entry = activeStateStreams.get(streamId);
-                        if (entry && !entry.captured) {
-                          sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: idbCached }));
-                        }
-                      });
+                    activeStateStreams.set(streamId, { cascadeId, captured: false, sock, stdBounds });
+                    if (stdBounds) {
+                      const highWater = convoHighWaterSteps.get(cascadeId) ?? -1;
+                      const isUsableCached = (payload) => {
+                        if (!payload) return false;
+                        const m = extractConvoStepMeta(payload);
+                        if (m.isEmpty || !m.isFullSnapshot) return false;
+                        if (highWater >= 0 && m.totalSteps !== null && m.totalSteps < highWater) return false;
+                        return true;
+                      };
+                      const ramCached = convoSnapshotCache.get(cascadeId);
+                      const bootCached = ramCached && Date.now() - ramCached.at < CONVO_CACHE_TTL_MS
+                        ? ramCached.payload
+                        : agyIdbCache.getBoot('convo:' + cascadeId);
+                      if (isUsableCached(bootCached)) {
+                        queueMicrotask(() => {
+                          if (sock.readyState === 1 && activeStateStreams.has(streamId)) {
+                            sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: bootCached }));
+                          }
+                        });
+                      } else {
+                        agyIdbCache.getConvoAsync(cascadeId).then((idbCached) => {
+                          if (!isUsableCached(idbCached) || sock.readyState !== 1) return;
+                          const entry = activeStateStreams.get(streamId);
+                          if (entry && !entry.captured) {
+                            sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: idbCached }));
+                          }
+                        });
+                      }
                     }
                     if (adoptedPreId) return;
                   }
                 } catch {}
               }
-              probeActiveSocket(4000, { timeoutMs: 450 });
+              probeActiveSocket(6000, { timeoutMs: 1500 });
             } else if (data.includes('"type":"cancel"')) {
               try {
                 const parsed = JSON.parse(data);
@@ -866,6 +1121,7 @@
                   openControlStreams.delete(parsed.streamId);
                   openStateStreams.delete(parsed.streamId);
                   activeStateStreams.delete(parsed.streamId);
+                  liveSummaryStreams.delete(parsed.streamId);
                   if (reverseAliases.has(parsed.streamId)) {
                     const preId = reverseAliases.get(parsed.streamId);
                     reverseAliases.delete(parsed.streamId);

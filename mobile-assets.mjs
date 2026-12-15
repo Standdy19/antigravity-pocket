@@ -1,10 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export { renderPushHtml, renderSetupHtml } from './client/pages.mjs';
+export { renderFilesHtml, renderPushHtml, renderSetupHtml } from './client/pages.mjs';
+export { renderMobileAppHtml, renderMobileManifest } from './client/mobile-app/shell.mjs';
 
 const clientDir = path.join(import.meta.dirname, 'client');
 const readClientFile = (name) => fs.readFileSync(path.join(clientDir, name), 'utf8');
+const mobileAppDir = path.join(clientDir, 'mobile-app');
+const readMobileAppFile = (name) => fs.readFileSync(path.join(mobileAppDir, name), 'utf8');
 
 export const MANIFEST_JSON = JSON.stringify(
   {
@@ -52,7 +55,19 @@ export const ICON_512 = fs.readFileSync(path.join(import.meta.dirname, 'icon-512
 export const MOBILE_CSS = readClientFile('mobile.css');
 export const SW_JS = readClientFile('sw.js');
 
-const mobileJsParts = ['idb-cache.js', 'ws-transport.js', 'ws-control.js', 'bridges.js', 'file-sheet.js', 'ui-runtime.js'].map(readClientFile);
+export const MOBILE_APP_CSS = readMobileAppFile('app.css');
+export const MOBILE_APP_JS = `(() => {
+  'use strict';
+${readMobileAppFile('markdown.js')}
+${readMobileAppFile('app.js')}
+})();`;
+
+export const FILE_SHEET_JS = `(() => {
+${readClientFile('file-sheet.js')}
+  initMobileFileSheet();
+})();`;
+
+const mobileJsParts = ['idb-cache.js', 'ws-transport.js', 'ws-control.js', 'bridges.js', 'ui-runtime.js'].map(readClientFile);
 export const MOBILE_JS = `(() => {
   if (window.__agyRelayMobileInit) return;
   window.__agyRelayMobileInit = true;

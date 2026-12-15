@@ -358,7 +358,14 @@ function writeSocketAsync(socket, buf) {
   });
 }
 
-function createPipelinedDirectionPump({ srcSocket, destSocket, transformMessage, onFatal }) {
+function createPipelinedDirectionPump({
+  srcSocket,
+  destSocket,
+  transformMessage,
+  onFatal,
+  ordered = false,
+  writeFrame = null,
+}) {
   const queue = [];
   let queuedBytes = 0;
   let running = false;
@@ -377,11 +384,17 @@ function createPipelinedDirectionPump({ srcSocket, destSocket, transformMessage,
     try {
       while (queue.length > 0 && !destSocket.destroyed) {
         const item = queue.shift();
-        const frame = await item.promise;
+        const frame = ordered ? await transformMessage(item.msg) : await item.promise;
         queuedBytes -= item.size;
         maybeResume();
         if (destSocket.destroyed) break;
-        await writeSocketAsync(destSocket, frame);
+        if (frame && frame.length > 0) {
+          if (writeFrame) {
+            await writeFrame(frame);
+          } else {
+            await writeSocketAsync(destSocket, frame);
+          }
+        }
       }
     } catch (err) {
       onFatal(err);
@@ -393,9 +406,13 @@ function createPipelinedDirectionPump({ srcSocket, destSocket, transformMessage,
 
   const parser = new WsFrameParser((msg) => {
     const size = msg.payload.length;
-    const promise = Promise.resolve().then(() => transformMessage(msg));
-    promise.catch(() => {});
-    queue.push({ promise, size });
+    if (ordered) {
+      queue.push({ msg, size });
+    } else {
+      const promise = Promise.resolve().then(() => transformMessage(msg));
+      promise.catch(() => {});
+      queue.push({ promise, size });
+    }
     queuedBytes += size;
     if (!paused && (queue.length >= MAX_PENDING_MESSAGES || queuedBytes >= MAX_PENDING_BYTES)) {
       paused = true;
@@ -429,11 +446,21 @@ function parseUpstreamHeadersBlock(headerText) {
   return { statusCode, headers };
 }
 
-export function attachWebSocketBridge({ req, clientSocket, upstreamSocket, head, rawRequestHeaders, onCleanup }) {
+export function attachWebSocketBridge({
+  req,
+  clientSocket,
+  upstreamSocket,
+  head,
+  rawRequestHeaders,
+  onCleanup,
+  messageInterceptor = null,
+}) {
   clientSocket.setNoDelay?.(true);
   upstreamSocket.setNoDelay?.(true);
 
-  if (!clientOffersPerMessageDeflate(req?.headers?.['sec-websocket-extensions'])) {
+  const clientWantsDeflate = clientOffersPerMessageDeflate(req?.headers?.['sec-websocket-extensions']);
+
+  if (!clientWantsDeflate && !messageInterceptor) {
     upstreamSocket.write(rawRequestHeaders);
     if (head && head.length > 0) upstreamSocket.write(head);
     clientSocket.pipe(upstreamSocket);
@@ -453,42 +480,85 @@ export function attachWebSocketBridge({ req, clientSocket, upstreamSocket, head,
   const hsChunks = [];
   let hsBytes = 0;
 
-  const activateDeflateBridge = (initialUpstreamBytes) => {
+  let clientWriteChain = Promise.resolve();
+  const writeClientSerialized = (buf) => {
+    if (!buf || buf.length === 0 || clientSocket.destroyed) return Promise.resolve();
+    const next = clientWriteChain.then(() => writeSocketAsync(clientSocket, buf));
+    clientWriteChain = next.catch(() => {});
+    return next;
+  };
+
+  const activateBridge = (initialUpstreamBytes, { useClientDeflate }) => {
+    const encodeFrameForClient = async ({ opcode, rsv1 = false, rsv2 = false, rsv3 = false, payload }) => {
+      const isControl = (opcode & 0x08) !== 0;
+      if (
+        !useClientDeflate ||
+        isControl ||
+        rsv1 ||
+        payload.length < DEFLATE_MIN_BYTES ||
+        (opcode !== 1 && opcode !== 2)
+      ) {
+        return encodeWsFrame({
+          opcode,
+          rsv1,
+          rsv2,
+          rsv3,
+          masked: false,
+          payload,
+        });
+      }
+      const level = payload.length >= DEFLATE_HIGH_LEVEL_THRESHOLD ? 4 : 3;
+      const compressed = await deflateWsPayload(payload, level);
+      if (compressed.length < payload.length) {
+        return encodeWsFrame({
+          opcode,
+          rsv1: true,
+          rsv2,
+          rsv3,
+          masked: false,
+          payload: compressed,
+        });
+      }
+      return encodeWsFrame({
+        opcode,
+        rsv1: false,
+        rsv2,
+        rsv3,
+        masked: false,
+        payload,
+      });
+    };
+
+    const hasUpstreamInterceptor = Boolean(messageInterceptor?.onUpstreamMessage);
+    const hasClientInterceptor = Boolean(messageInterceptor?.onClientMessage);
+
     const pumpUpstreamToClient = createPipelinedDirectionPump({
       srcSocket: upstreamSocket,
       destSocket: clientSocket,
       onFatal: abortBridge,
+      ordered: hasUpstreamInterceptor,
+      writeFrame: hasClientInterceptor || hasUpstreamInterceptor ? writeClientSerialized : null,
       transformMessage: async (msg) => {
         const isControl = (msg.opcode & 0x08) !== 0;
-        if (isControl || msg.rsv1 || msg.payload.length < DEFLATE_MIN_BYTES || (msg.opcode !== 1 && msg.opcode !== 2)) {
-          return encodeWsFrame({
-            opcode: msg.opcode,
-            rsv1: msg.rsv1,
-            rsv2: msg.rsv2,
-            rsv3: msg.rsv3,
-            masked: false,
-            payload: msg.payload,
-          });
+        let payload = msg.payload;
+        let rsv1 = msg.rsv1;
+        if (!isControl && msg.opcode === 1 && hasUpstreamInterceptor) {
+          if (rsv1) {
+            payload = await inflateWsPayload(payload);
+            rsv1 = false;
+          }
+          const decision = await messageInterceptor.onUpstreamMessage(payload.toString('utf8'));
+          if (!decision || decision.action === 'drop') return null;
+          if (decision.action === 'forward' && typeof decision.text === 'string') {
+            payload = Buffer.from(decision.text, 'utf8');
+          }
         }
-        const level = msg.payload.length >= DEFLATE_HIGH_LEVEL_THRESHOLD ? 4 : 3;
-        const compressed = await deflateWsPayload(msg.payload, level);
-        if (compressed.length < msg.payload.length) {
-          return encodeWsFrame({
-            opcode: msg.opcode,
-            rsv1: true,
-            rsv2: msg.rsv2,
-            rsv3: msg.rsv3,
-            masked: false,
-            payload: compressed,
-          });
-        }
-        return encodeWsFrame({
+        return encodeFrameForClient({
           opcode: msg.opcode,
-          rsv1: false,
+          rsv1,
           rsv2: msg.rsv2,
           rsv3: msg.rsv3,
-          masked: false,
-          payload: msg.payload,
+          payload,
         });
       },
     });
@@ -497,11 +567,36 @@ export function attachWebSocketBridge({ req, clientSocket, upstreamSocket, head,
       srcSocket: clientSocket,
       destSocket: upstreamSocket,
       onFatal: abortBridge,
+      ordered: hasClientInterceptor,
       transformMessage: async (msg) => {
         const isControl = (msg.opcode & 0x08) !== 0;
         let payload = msg.payload;
         if (!isControl && msg.rsv1) {
           payload = await inflateWsPayload(payload);
+        }
+        if (!isControl && msg.opcode === 1 && hasClientInterceptor) {
+          const decision = await messageInterceptor.onClientMessage(payload.toString('utf8'));
+          if (!decision || decision.action === 'drop') return null;
+          if (decision.action === 'reply') {
+            const replyMsgs = Array.isArray(decision.messages) ? decision.messages : [];
+            if (replyMsgs.length > 0 && !clientSocket.destroyed) {
+              const frames = [];
+              for (const text of replyMsgs) {
+                frames.push(
+                  await encodeFrameForClient({
+                    opcode: 1,
+                    payload: Buffer.from(String(text), 'utf8'),
+                  }),
+                );
+              }
+              const merged = frames.length === 1 ? frames[0] : Buffer.concat(frames);
+              await writeClientSerialized(merged);
+            }
+            return null;
+          }
+          if (decision.action === 'forward' && typeof decision.text === 'string') {
+            payload = Buffer.from(decision.text, 'utf8');
+          }
         }
         return encodeWsFrame({
           opcode: msg.opcode,
@@ -547,7 +642,7 @@ export function attachWebSocketBridge({ req, clientSocket, upstreamSocket, head,
     const headerText = headerBuf.toString('latin1');
     const { statusCode, headers } = parseUpstreamHeadersBlock(headerText);
 
-    if (statusCode !== 101 || headers['sec-websocket-extensions']) {
+    if (statusCode !== 101) {
       if (!clientSocket.destroyed) {
         clientSocket.write(combined);
       }
@@ -560,11 +655,30 @@ export function attachWebSocketBridge({ req, clientSocket, upstreamSocket, head,
       return;
     }
 
-    const modifiedHeaders = `${headerText}\r\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n\r\n`;
-    if (!clientSocket.destroyed) {
-      clientSocket.write(modifiedHeaders, 'latin1');
+    const useClientDeflate = clientWantsDeflate && !headers['sec-websocket-extensions'];
+
+    if (!useClientDeflate && !messageInterceptor) {
+      if (!clientSocket.destroyed) {
+        clientSocket.write(combined);
+      }
+      if (head && head.length > 0 && !upstreamSocket.destroyed) {
+        upstreamSocket.write(head);
+      }
+      if (!clientSocket.destroyed) clientSocket.resume();
+      clientSocket.pipe(upstreamSocket);
+      upstreamSocket.pipe(clientSocket);
+      return;
     }
-    activateDeflateBridge(trailing);
+
+    if (useClientDeflate) {
+      const modifiedHeaders = `${headerText}\r\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n\r\n`;
+      if (!clientSocket.destroyed) {
+        clientSocket.write(modifiedHeaders, 'latin1');
+      }
+    } else if (!clientSocket.destroyed) {
+      clientSocket.write(`${headerText}\r\n\r\n`, 'latin1');
+    }
+    activateBridge(trailing, { useClientDeflate });
   };
 
   upstreamSocket.on('data', onUpstreamHandshakeData);
