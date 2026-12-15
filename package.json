@@ -1,18 +1,19 @@
 {
-  "name": "agy-web-relay",
+  "name": "antigravity-pocket",
   "version": "1.0.0",
-  "description": "Zero-dependency HTTPS + HTTP/2 + HTTP/3 WebTransport reverse proxy for Antigravity with native-feel iOS/iPadOS split-view PWA, live voice chat, single-project isolation, and Windows Tailscale scripts.",
+  "description": "Antigravity Pocket — Native-feel iOS/iPadOS split-view PWA, live voice chat, single-project isolation, and Windows Tailscale relay for Google Antigravity (zero npm deps).",
   "type": "module",
   "license": "MIT",
-  "homepage": "https://github.com/Standdy19/agy-web-relay#readme",
+  "homepage": "https://github.com/Standdy19/antigravity-pocket#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Standdy19/agy-web-relay.git"
+    "url": "https://github.com/Standdy19/antigravity-pocket.git"
   },
   "engines": {
     "node": ">=22.0.0"
   },
   "bin": {
+    "antigravity-pocket": "./agy-web-relay.mjs",
     "agy-web-relay": "./agy-web-relay.mjs"
   },
   "scripts": {

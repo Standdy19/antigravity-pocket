@@ -1,4 +1,4 @@
-# agy-web-relay — Native-Feel iOS / iPadOS PWA & Project-Isolated Relay for Antigravity
+# Antigravity Pocket — Native-Feel iOS / iPadOS PWA & Project-Isolated Relay for Antigravity
 
 English | [简体中文](./README.zh-CN.md)
 
@@ -14,7 +14,7 @@ Access and control your local **Google Antigravity** desktop agent from **iPhone
 
 ## What's New vs. Upstream
 
-| Capability | Upstream `agy-web-relay` | This Enhanced Edition |
+| Capability | Upstream `agy-web-relay` | **Antigravity Pocket** |
 |---|---|---|
 | **Mobile UI (`/m`)** | Patches desktop SPA with mobile CSS & drawer | Dedicated **Native-Feel iOS / iPadOS PWA (`/m`)** — 3-layer GPU 120Hz edge-swipe navigation, lightweight slim API + SSE, zero desktop bundle bloat |
 | **iPadOS Support** | Single-column mobile view | **Adaptive iPadOS Split-View** (collapsible sidebar with `⌘\` shortcut + right chat pane) |
@@ -51,8 +51,8 @@ Access and control your local **Google Antigravity** desktop agent from **iPhone
 
 1. Clone this repository:
    ```powershell
-   git clone https://github.com/Standdy19/agy-web-relay.git
-   cd agy-web-relay
+   git clone https://github.com/Standdy19/antigravity-pocket.git
+   cd antigravity-pocket
    ```
 2. Start the relay (auto-detects your Tailscale IPv4 address):
    - **Interactive console**: Double-click `启动手机远程中继.bat` (or run `.\start-relay.ps1 -NoAuth`)
@@ -78,8 +78,8 @@ Want to give a family member, collaborator, or secondary device access to **only
 ### Option C: macOS / Linux CLI
 
 ```bash
-git clone https://github.com/Standdy19/agy-web-relay.git
-cd agy-web-relay
+git clone https://github.com/Standdy19/antigravity-pocket.git
+cd antigravity-pocket
 
 # With Basic Auth (default)
 node agy-web-relay.mjs --bind <your-tailscale-or-easytier-ip> --port 8421

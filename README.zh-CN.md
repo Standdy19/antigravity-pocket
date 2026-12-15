@@ -1,4 +1,4 @@
-# agy-web-relay — Antigravity 手机 / iPad 原生手感远程遥控中继（增强版）
+# Antigravity Pocket — 装进口袋的 Antigravity（iOS / iPadOS 原生手感远程遥控端）
 
 [English](./README.md) | 简体中文
 
@@ -14,7 +14,7 @@
 
 ## 相比原版新增了什么？
 
-| 能力维度 | 原版 `agy-web-relay` | 本增强版 |
+| 能力维度 | 原版 `agy-web-relay` | **Antigravity Pocket** |
 |---|---|---|
 | **移动端极速界面（`/m`）** | 在桌面版 SPA 上注入移动端样式与抽屉 | 全新打造的 **iOS / iPadOS 原生手感 PWA（`/m`）**——三层视图 + 纯 GPU 120Hz 侧滑返回、精简移动端 API + SSE 流，彻底摆脱桌面端重包卡顿 |
 | **iPadOS 分屏适配** | 单栏移动视图 | **iPadOS 自适应左右分屏**（支持 `⌘\` 快捷键展开/收起左侧项目与对话栏） |
@@ -49,8 +49,8 @@
 
 1. 克隆项目：
    ```powershell
-   git clone https://github.com/Standdy19/agy-web-relay.git
-   cd agy-web-relay
+   git clone https://github.com/Standdy19/antigravity-pocket.git
+   cd antigravity-pocket
    ```
 2. 启动中继（脚本会自动获取你的 Tailscale IPv4 地址）：
    - **前台调试启动**：双击 `启动手机远程中继.bat`（或运行 `.\start-relay.ps1 -NoAuth`）
@@ -77,8 +77,8 @@
 ### 方式三：macOS / Linux 命令行启动
 
 ```bash
-git clone https://github.com/Standdy19/agy-web-relay.git
-cd agy-web-relay
+git clone https://github.com/Standdy19/antigravity-pocket.git
+cd antigravity-pocket
 
 # 默认开启 Basic Auth
 node agy-web-relay.mjs --bind <你的私有内网IP> --port 8421
