@@ -12,6 +12,31 @@
 
 ---
 
+## 界面预览
+
+### iPhone 极速端（原生浅色 & OLED 深色双主题）
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/screenshots/iphone-home.png" alt="iPhone 主页与模型额度圆环" width="320" /><br />
+      <sub><b>项目主页、全局搜索与实时 SVG 模型额度圆环</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/screenshots/iphone-chat.png" alt="iPhone 深色模式对话界面" width="320" /><br />
+      <sub><b>OLED 深色对话、Markdown 表格/代码块与实时语音入口</b></sub>
+    </td>
+  </tr>
+</table>
+
+### iPadOS 自适应左右分屏（支持 `⌘\` 快捷展开/收起侧栏）
+
+<p align="center">
+  <img src="./docs/screenshots/ipad-split.png" alt="iPadOS 左右分屏视图" width="900" />
+</p>
+
+---
+
 ## 相比原版新增了什么？
 
 | 能力维度 | 原版 `agy-web-relay` | **Antigravity Pocket** |

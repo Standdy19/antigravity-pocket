@@ -12,6 +12,31 @@ Access and control your local **Google Antigravity** desktop agent from **iPhone
 
 ---
 
+## Screenshots
+
+### iPhone — Native-Feel PWA (Light & OLED Dark Mode)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/screenshots/iphone-home.png" alt="iPhone Home & Model Quota Rings" width="320" /><br />
+      <sub><b>Projects, Spotlight Search & Live SVG Model Quota Rings</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/screenshots/iphone-chat.png" alt="iPhone Chat OLED Dark Mode" width="320" /><br />
+      <sub><b>OLED Dark Chat, Rich Markdown Tables/Code & Live Voice Button</b></sub>
+    </td>
+  </tr>
+</table>
+
+### iPadOS — Adaptive Dual-Pane Split View (`⌘\` Collapsible Sidebar)
+
+<p align="center">
+  <img src="./docs/screenshots/ipad-split.png" alt="iPadOS Dual-Pane Split View" width="900" />
+</p>
+
+---
+
 ## What's New vs. Upstream
 
 | Capability | Upstream `agy-web-relay` | **Antigravity Pocket** |
