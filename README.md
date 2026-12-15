@@ -63,6 +63,22 @@ Access and control your local **Google Antigravity** desktop agent from **iPhone
 
 ---
 
+## How It Works & Private Network Setup (3-Minute Remote Access)
+
+### How It Works
+- **Host PC Stays On**: Your computer runs **Google Antigravity** and this lightweight background relay (`agy-web-relay.mjs`). Your phone or tablet acts as a zero-compute remote terminal (works on **iPhone, iPad, Android phones, and Android tablets**).
+- **100% Direct & Private (Zero Third-Party Cloud)**: All traffic travels directly between your own devices over a private encrypted virtual LAN + locally generated self-signed HTTPS CA certificate. Zero third-party relay servers, zero npm dependencies.
+
+### Remote Tunneling Options (No VPS / No Public IP Needed)
+
+| Scenario | Recommended Setup | Steps |
+|---|---|---|
+| **Outside (5G / Office / Travel) — Recommended** | **Tailscale** (free personal plan, WireGuard P2P encryption) | 1. Install [Tailscale](https://tailscale.com/download) on both your host PC and phone/tablet.<br>2. Sign in with the **same account** and turn Tailscale ON on both devices.<br>3. Your PC gets a stable private `100.x.x.x` IP — `start-relay.ps1` detects it automatically! |
+| **Outside (Mainland China / No Foreign App Store ID)** | **EasyTier** (free, open-source mesh VPN) | Join both your PC and phone/tablet to the same private EasyTier network (`10.126.126.x` or `100.64.x.x`), then run with `--wait-easytier` or `--bind <your-easytier-ip>`. |
+| **Home Wi-Fi Only** | **Direct LAN IP** (no VPN app needed) | Find your PC's local IP (e.g., `192.168.1.50`) and start with `--bind 192.168.1.50`. |
+
+---
+
 ## Quick Start
 
 ### Prerequisites
