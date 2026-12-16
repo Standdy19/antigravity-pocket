@@ -5102,7 +5102,7 @@
                 const dlUrl =
                   '/relay-files/download?root=' + encodeURIComponent(pfRootId) + '&path=' + encodeURIComponent(en.relPath);
                 const canRead = /\.(?:md|markdown|mdx|txt|json|jsonl|csv|log|ya?ml|xml|html|css|js|mjs|ts|py|sql|sh|ps1)$/i.test(en.name || '') && (en.size || 0) <= 2 * 1024 * 1024;
-                const canOffice = /\.(?:docx?|xlsx?|pptx?|pdf)$/i.test(en.name || '') && (en.size || 0) <= 30 * 1024 * 1024;
+                const canOffice = /\.(?:docx?|xlsx?|pptx?|pdf)$/i.test(en.name || '') && (en.size || 0) <= 512 * 1024 * 1024;
                 const isImgFile = /\.(?:png|jpe?g|webp|gif)$/i.test(en.name || '') && (en.size || 0) <= 20 * 1024 * 1024;
                 return (
                   '<div class="pf-row">' +
