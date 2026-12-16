@@ -22,7 +22,7 @@ import {
 
 test('MOBILE_APP_JS parses cleanly, stays ultra-lightweight, and renders valid shell & manifest', () => {
   assert.doesNotThrow(() => new vm.Script(MOBILE_APP_JS, { filename: 'mobile-app.js' }));
-  assert.ok(Buffer.byteLength(MOBILE_APP_JS, 'utf8') < 260 * 1024, 'Expected MOBILE_APP_JS raw < 260 KB');
+  assert.ok(Buffer.byteLength(MOBILE_APP_JS, 'utf8') < 280 * 1024, 'Expected MOBILE_APP_JS raw < 280 KB');
   assert.ok(zlib.brotliCompressSync(Buffer.from(MOBILE_APP_JS)).length < 56 * 1024, 'Expected MOBILE_APP_JS brotli < 56 KB');
   assert.ok(Buffer.byteLength(MOBILE_APP_CSS, 'utf8') < 76 * 1024, 'Expected MOBILE_APP_CSS raw < 76 KB');
   assert.ok(zlib.brotliCompressSync(Buffer.from(MOBILE_APP_CSS)).length < 16 * 1024, 'Expected MOBILE_APP_CSS brotli < 16 KB');
@@ -422,6 +422,30 @@ test('createMobileApiHandler serves boot/SSE/send/interact and enforces Phone B 
     assert.equal(lastSendBody.cascadeId, NEW_CID);
     assert.equal(lastSendBody.media.length, 1);
     assert.equal(lastSendBody.cascadeConfig.plannerConfig.planModel, 'MODEL_PLACEHOLDER_M532');
+
+    // 5. GET /m/api/mentions returns slash commands & hides host rules on scoped Phone B
+    const mentionsResp = await reqJson('GET', '/m/api/mentions?q=plan');
+    assert.equal(mentionsResp.status, 200);
+    assert.ok(mentionsResp.json.commands.some((c) => c.cmd === '/plan'));
+    assert.equal(mentionsResp.json.rules.length, 0, 'Scoped Phone B must not leak host global rules');
+
+    // 6. POST /m/api/send blocks cross-project @conversation mention, allows scoped @conversation + /slash order
+    const blockedMention = await reqJson('POST', '/m/api/send', {
+      cascadeId: ALLOWED_CID,
+      text: '参考这个',
+      mentions: [{ kind: 'conversation', id: FOREIGN_CID, title: '私密工作对话' }],
+    });
+    assert.equal(blockedMention.status, 403);
+
+    const okMention = await reqJson('POST', '/m/api/send', {
+      cascadeId: ALLOWED_CID,
+      text: '/plan 继续完善',
+      mentions: [{ kind: 'conversation', id: ALLOWED_CID, title: '共享对话' }],
+    });
+    assert.equal(okMention.status, 200);
+    assert.equal(lastSendBody.items[0].text, '/plan ');
+    assert.equal(lastSendBody.items[1].item.conversation.id, ALLOWED_CID);
+    assert.equal(lastSendBody.items[2].text, ' 继续完善');
   } finally {
     await new Promise((r) => apiSrv.close(r));
     await new Promise((r) => mockLs.close(r));

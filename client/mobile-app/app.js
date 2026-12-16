@@ -107,8 +107,9 @@
     pinnedToBottom: true,
     pendingImages: [], // { mimeType, dataBase64, previewUrl }
     pendingAudios: [], // { mimeType, dataBase64, durationSeconds }
+    pendingMentions: [], // { kind: 'conversation'|'file', id?, title?, lastModifiedTime?, uri?, name, subkind? }
     processingImages: 0,
-    queuedByConvo: new Map(), // cascadeId -> [{ id, text, images, audios }]
+    queuedByConvo: new Map(), // cascadeId -> [{ id, text, images, audios, mentions }]
     sending: false,
     interactionDrafts: new Map(), // stepIndex -> { selections: { qIdx: Set }, writeIns: {} }
     swipedRowId: '',
@@ -1271,10 +1272,11 @@
     if (saved) return saved.replace(/\s+/g, ' ').slice(0, 40);
     const media =
       key === draftKeyFor(state.activeId)
-        ? { images: state.pendingImages, audios: state.pendingAudios }
+        ? { images: state.pendingImages, audios: state.pendingAudios, mentions: state.pendingMentions }
         : state.mediaDraftsByConvo.get(key);
     if (media?.images?.length > 0) return '待发 ' + media.images.length + ' 张图片';
     if (media?.audios?.length > 0) return '待发语音消息';
+    if (media?.mentions?.length > 0) return '@' + (media.mentions[0].name || '引用');
     if (cid) {
       const q = state.queuedByConvo.get(cid);
       if (q && q.length > 0) return '待发送 ' + q.length + ' 条';
@@ -1294,6 +1296,7 @@
     if (key === draftKeyFor(state.activeId)) {
       state.pendingImages = [];
       state.pendingAudios = [];
+      state.pendingMentions = [];
     }
     if (existedText) persistDraftsToStorage();
     if (existedText || existedMedia) {
@@ -2068,6 +2071,10 @@
             }
             if (item.attachments?.length) {
               for (const a of item.attachments) {
+                if (a.kind === 'conversation') {
+                  chips.push('<span class="attach-chip">💬 @' + escapeHtml(a.name) + '</span>');
+                  continue;
+                }
                 const readable = a.uri && /\.(?:md|markdown|mdx|txt|json|csv|log|ya?ml|html|js|mjs|ts|py|sql)$/i.test(a.name || '');
                 if (readable) {
                   chips.push('<button type="button" class="attach-chip clickable" data-artifact-uri="' + escapeHtml(a.uri) + '">📄 ' + escapeHtml(a.name) + ' ›</button>');
@@ -2343,7 +2350,10 @@
   function updateSendButton() {
     const isRunning = state.convo.status === 'running';
     const hasInput =
-      composerInput.value.trim().length > 0 || state.pendingImages.length > 0 || state.pendingAudios.length > 0;
+      composerInput.value.trim().length > 0 ||
+      state.pendingImages.length > 0 ||
+      state.pendingAudios.length > 0 ||
+      state.pendingMentions.length > 0;
     const showLiveBtn = !isRunning && !hasInput && !state.sending;
     if (btnLiveVoice) {
       btnLiveVoice.style.display = showLiveBtn ? 'inline-flex' : 'none';
@@ -2379,12 +2389,13 @@
     else state.draftsByConvo.delete(k);
 
     const prevMedia = state.mediaDraftsByConvo.get(k);
-    const prevMediaSig = prevMedia ? `${prevMedia.images.length}:${prevMedia.audios.length}` : '0:0';
-    const nextMediaSig = `${state.pendingImages.length}:${state.pendingAudios.length}`;
-    if (state.pendingImages.length > 0 || state.pendingAudios.length > 0) {
+    const prevMediaSig = prevMedia ? `${prevMedia.images.length}:${prevMedia.audios.length}:${(prevMedia.mentions || []).length}` : '0:0:0';
+    const nextMediaSig = `${state.pendingImages.length}:${state.pendingAudios.length}:${state.pendingMentions.length}`;
+    if (state.pendingImages.length > 0 || state.pendingAudios.length > 0 || state.pendingMentions.length > 0) {
       state.mediaDraftsByConvo.set(k, {
         images: state.pendingImages.slice(),
         audios: state.pendingAudios.slice(),
+        mentions: state.pendingMentions.slice(),
       });
     } else {
       state.mediaDraftsByConvo.delete(k);
@@ -2392,7 +2403,7 @@
 
     if (prev !== next) persistDraftsToStorage();
     if (prev !== next || prevMediaSig !== nextMediaSig) {
-      notifyDraftListChange(Boolean(prev) !== Boolean(next) || (prevMediaSig === '0:0') !== (nextMediaSig === '0:0'));
+      notifyDraftListChange(Boolean(prev) !== Boolean(next) || (prevMediaSig === '0:0:0') !== (nextMediaSig === '0:0:0'));
     }
   }
 
@@ -2400,8 +2411,9 @@
     const k = draftKeyFor(cid);
     composerInput.value = state.draftsByConvo.get(k) || '';
     const media = state.mediaDraftsByConvo.get(k);
-    state.pendingImages = media ? media.images.slice() : [];
-    state.pendingAudios = media ? media.audios.slice() : [];
+    state.pendingImages = media ? (media.images || []).slice() : [];
+    state.pendingAudios = media ? (media.audios || []).slice() : [];
+    state.pendingMentions = media ? (media.mentions || []).slice() : [];
     autoResizeComposer();
     renderSlashBar();
     renderComposerPreviews();
@@ -2855,8 +2867,8 @@
   }
 
   // ===== Send / Queue / Cancel / Interact / Load Older =====
-  async function dispatchMessagePayload({ text, images = [], audios = [], targetId = '' }) {
-    if ((!text && images.length === 0 && audios.length === 0) || state.sending) return false;
+  async function dispatchMessagePayload({ text, images = [], audios = [], mentions = [], targetId = '' }) {
+    if ((!text && images.length === 0 && audios.length === 0 && mentions.length === 0) || state.sending) return false;
     state.sending = true;
     const cid = targetId || state.activeId;
     if (cid === state.activeId) {
@@ -2866,7 +2878,7 @@
       }
       state.convo.optimisticAfterIndex = maxIdx;
       state.convo.localSendAt = Date.now();
-      state.convo.optimisticUserText = text;
+      state.convo.optimisticUserText = text || (mentions.length ? mentions.map((m) => '@' + (m.name || m.title || '')).join(' ') : '');
       state.convo.optimisticUserImages = images.length;
       state.convo.optimisticUserAudios = audios.length;
       state.pinnedToBottom = true;
@@ -2884,6 +2896,11 @@
           dataBase64: a.dataBase64,
           durationSeconds: a.durationSeconds,
         })),
+        mentions: mentions.map((m) =>
+          m.kind === 'conversation'
+            ? { kind: 'conversation', id: m.id, title: m.title || m.name, lastModifiedTime: m.lastModifiedTime || '' }
+            : { kind: 'file', uri: m.uri, name: m.name },
+        ),
       });
       const sendOnce = async () => {
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -2951,6 +2968,7 @@
       text: next.text,
       images: next.images,
       audios: next.audios,
+      mentions: next.mentions || [],
       targetId: cid,
     });
     if (!ok) {
@@ -2966,7 +2984,8 @@
     const text = composerInput.value.trim();
     const images = state.pendingImages.slice();
     const audios = state.pendingAudios.slice();
-    const hasPayload = Boolean(text || images.length > 0 || audios.length > 0);
+    const mentions = state.pendingMentions.slice();
+    const hasPayload = Boolean(text || images.length > 0 || audios.length > 0 || mentions.length > 0);
 
     if (isRunning && !hasPayload) {
       if (!state.activeId) return;
@@ -3000,6 +3019,7 @@
     renderSlashBar();
     state.pendingImages = [];
     state.pendingAudios = [];
+    state.pendingMentions = [];
     renderComposerPreviews();
 
     // If AI is currently running in an existing conversation -> queue into Pending / 待发送!
@@ -3010,6 +3030,7 @@
         text,
         images,
         audios,
+        mentions,
       });
       state.queuedByConvo.set(originId, qList);
       renderQueueDock();
@@ -3018,12 +3039,13 @@
       return;
     }
 
-    const ok = await dispatchMessagePayload({ text, images, audios, targetId: originId });
+    const ok = await dispatchMessagePayload({ text, images, audios, mentions, targetId: originId });
     if (!ok) {
       if (draftKeyFor(state.activeId) === originKey) {
         composerInput.value = text;
         state.pendingImages = images;
         state.pendingAudios = audios;
+        state.pendingMentions = mentions;
         saveCurrentDraft();
         autoResizeComposer();
         renderComposerPreviews();
@@ -3032,8 +3054,8 @@
           state.draftsByConvo.set(originKey, text);
           persistDraftsToStorage();
         }
-        if (images.length > 0 || audios.length > 0) {
-          state.mediaDraftsByConvo.set(originKey, { images, audios });
+        if (images.length > 0 || audios.length > 0 || mentions.length > 0) {
+          state.mediaDraftsByConvo.set(originKey, { images, audios, mentions });
         }
         notifyDraftListChange(true);
       }
@@ -3218,7 +3240,7 @@
   }
 
   function renderComposerPreviews() {
-    if (state.pendingImages.length === 0 && state.pendingAudios.length === 0) {
+    if (state.pendingImages.length === 0 && state.pendingAudios.length === 0 && state.pendingMentions.length === 0) {
       composerPreviews.classList.remove('show');
       composerPreviews.innerHTML = '';
       updateSendButton();
@@ -3226,6 +3248,20 @@
       return;
     }
     composerPreviews.classList.add('show');
+    const mentionsHtml = state.pendingMentions
+      .map((m, idx) => {
+        const ico = m.kind === 'conversation' ? '💬' : m.subkind === 'rule' ? '📏' : m.subkind === 'skill' ? '✨' : '📄';
+        return (
+          '<div class="mention-chip-wrap"><span>' +
+          ico +
+          ' @' +
+          escapeHtml(m.name || m.title || '引用') +
+          '</span><button type="button" class="mention-chip-rm" data-rm-mention="' +
+          idx +
+          '">×</button></div>'
+        );
+      })
+      .join('');
     const imgsHtml = state.pendingImages
       .map(
         (img, idx) =>
@@ -3246,7 +3282,7 @@
           '">×</button></div>',
       )
       .join('');
-    composerPreviews.innerHTML = imgsHtml + audsHtml;
+    composerPreviews.innerHTML = mentionsHtml + imgsHtml + audsHtml;
     updateSendButton();
     notifyDraftListChange(true);
   }
@@ -3844,31 +3880,234 @@
     }
   }
 
-  // ===== Quick Slash Commands Bar =====
-  const SLASH_COMMANDS = [
+  // ===== Quick Slash Commands (/) & @ Mention Picker =====
+  const DEFAULT_SLASH_COMMANDS = [
     { cmd: '/plan', desc: '先出详细计划' },
     { cmd: '/boost', desc: '深度思考增强' },
     { cmd: '/goal', desc: '彻底执行到底' },
     { cmd: '/grill-me', desc: '提问对齐细节' },
     { cmd: '/compact', desc: '压缩上下文' },
     { cmd: '/learn', desc: '记住此次经验' },
+    { cmd: '/swarm', desc: '多 AI 蜂群协作' },
+    { cmd: '/teamwork', desc: '团队多智能体协同' },
+    { cmd: '/schedule', desc: '定时与周期任务' },
+    { cmd: '/browser', desc: '浏览器网页操作' },
+    { cmd: '/automation', desc: '后台自动化' },
+    { cmd: '/plugin', desc: '插件管理' },
   ];
+  let cachedSlashCommands = DEFAULT_SLASH_COMMANDS;
+  let slashCommandsLoaded = false;
+  let mentionFetchTimer = 0;
+  let mentionFetchSeq = 0;
+  let mentionRemoteCache = { key: '', files: [], rules: [], loading: false };
+  let activePickerToken = null; // { mode: 'slash'|'mention', start, end, query }
+  let activeMentionCandidates = [];
 
-  function renderSlashBar(forceShow = false) {
+  function getActiveProjectIdForMentions() {
+    if (state.boot.scopeProject?.id) return state.boot.scopeProject.id;
+    if (state.activeId) {
+      const s = state.summaries.get(state.activeId);
+      if (s?.projectId && s.projectId !== 'outside-of-project') return s.projectId;
+    }
+    if (state.selectedNewChatProject && state.selectedNewChatProject !== 'outside-of-project') {
+      return state.selectedNewChatProject;
+    }
+    return '';
+  }
+
+  function detectComposerTrigger() {
+    const raw = composerInput.value || '';
+    const pos = typeof composerInput.selectionStart === 'number' ? composerInput.selectionStart : raw.length;
+    const before = raw.slice(0, pos);
+    const slashM = before.match(/(^|[\s])([/／])([a-zA-Z0-9_-]*)$/);
+    if (slashM) {
+      const start = pos - slashM[2].length - slashM[3].length;
+      return { mode: 'slash', start, end: pos, query: slashM[3].toLowerCase() };
+    }
+    const atM = before.match(/(^|[\s])([@＠])([^\s@＠]*)$/);
+    if (atM) {
+      const start = pos - atM[2].length - atM[3].length;
+      return { mode: 'mention', start, end: pos, query: atM[3].toLowerCase() };
+    }
+    return null;
+  }
+
+  function ensureSlashCommandsLoaded() {
+    if (slashCommandsLoaded) return;
+    slashCommandsLoaded = true;
+    apiJson('/m/api/mentions')
+      .then((res) => {
+        if (Array.isArray(res?.commands) && res.commands.length > 0) {
+          cachedSlashCommands = res.commands;
+          if (slashBar?.classList.contains('show') && !slashBar.classList.contains('mention-mode')) {
+            renderSlashBar(false);
+          }
+        }
+      })
+      .catch(() => {
+        slashCommandsLoaded = false;
+      });
+  }
+
+  function fetchRemoteMentions(query, projId) {
+    const key = `${projId}|${query}`;
+    if (mentionRemoteCache.key === key && !mentionRemoteCache.loading) return;
+    if (mentionFetchTimer) clearTimeout(mentionFetchTimer);
+    mentionRemoteCache = { key, files: mentionRemoteCache.files, rules: mentionRemoteCache.rules, loading: true };
+    const seq = ++mentionFetchSeq;
+    mentionFetchTimer = setTimeout(async () => {
+      mentionFetchTimer = 0;
+      try {
+        const res = await apiJson(
+          '/m/api/mentions?q=' + encodeURIComponent(query) + (projId ? '&projectId=' + encodeURIComponent(projId) : ''),
+        );
+        if (seq !== mentionFetchSeq) return;
+        if (Array.isArray(res?.commands) && res.commands.length > 0) {
+          cachedSlashCommands = res.commands;
+          slashCommandsLoaded = true;
+        }
+        mentionRemoteCache = {
+          key,
+          files: Array.isArray(res?.files) ? res.files : [],
+          rules: Array.isArray(res?.rules) ? res.rules : [],
+          loading: false,
+        };
+        if (activePickerToken?.mode === 'mention' && slashBar?.classList.contains('show')) {
+          renderMentionPickerList(activePickerToken.query);
+        }
+      } catch {
+        if (seq === mentionFetchSeq) mentionRemoteCache.loading = false;
+      }
+    }, 110);
+  }
+
+  function renderMentionPickerList(q) {
+    activeMentionCandidates = [];
+    const sections = [];
+    const addCandidate = (obj) => {
+      const idx = activeMentionCandidates.length;
+      activeMentionCandidates.push(obj);
+      return idx;
+    };
+
+    // 1. Instant 0ms local conversations
+    const convos = [...state.summaries.values()]
+      .filter((s) => !s.archived && s.id && s.id !== state.activeId)
+      .filter((s) => !q || String(s.title || '').toLowerCase().includes(q) || getProjectName(s.projectId).toLowerCase().includes(q))
+      .sort((a, b) => (b.updatedMs || 0) - (a.updatedMs || 0))
+      .slice(0, 8);
+    if (convos.length > 0) {
+      sections.push(
+        '<div class="mention-sec-lbl">💬 历史对话</div>' +
+          convos
+            .map((c) => {
+              const idx = addCandidate({
+                kind: 'conversation',
+                id: c.id,
+                title: c.title || '未命名对话',
+                name: c.title || '未命名对话',
+                lastModifiedTime: c.updatedAt || '',
+              });
+              const pName = c.projectId && c.projectId !== 'outside-of-project' ? getProjectName(c.projectId) : '独立对话';
+              return (
+                '<button type="button" class="mention-row" data-mention-idx="' +
+                idx +
+                '"><span class="mention-ico">💬</span><span class="mention-txt"><span class="mention-name">' +
+                escapeHtml(c.title || '未命名对话') +
+                '</span><span class="mention-sub">' +
+                escapeHtml(pName) +
+                (c.updatedAt ? ' · ' + escapeHtml(relTime(c.updatedAt)) : '') +
+                '</span></span></button>'
+              );
+            })
+            .join(''),
+      );
+    }
+
+    // 2. Project files from /m/api/mentions
+    const files = (mentionRemoteCache.files || []).slice(0, 12);
+    if (files.length > 0) {
+      sections.push(
+        '<div class="mention-sec-lbl">📄 项目文件</div>' +
+          files
+            .map((f) => {
+              const idx = addCandidate({ kind: 'file', subkind: 'file', name: f.name, uri: f.uri });
+              return (
+                '<button type="button" class="mention-row" data-mention-idx="' +
+                idx +
+                '"><span class="mention-ico">📄</span><span class="mention-txt"><span class="mention-name">' +
+                escapeHtml(f.name) +
+                '</span><span class="mention-sub">' +
+                escapeHtml((f.rootName ? f.rootName + ' / ' : '') + (f.relPath || '')) +
+                '</span></span></button>'
+              );
+            })
+            .join(''),
+      );
+    }
+
+    // 3. Rules & skills (unscoped)
+    const rules = (mentionRemoteCache.rules || []).slice(0, 8);
+    if (rules.length > 0) {
+      sections.push(
+        '<div class="mention-sec-lbl">📏 规则与技能</div>' +
+          rules
+            .map((r) => {
+              const idx = addCandidate({ kind: 'file', subkind: r.subkind || 'rule', name: r.name, uri: r.uri });
+              return (
+                '<button type="button" class="mention-row" data-mention-idx="' +
+                idx +
+                '"><span class="mention-ico">' +
+                (r.subkind === 'skill' ? '✨' : '📏') +
+                '</span><span class="mention-txt"><span class="mention-name">' +
+                escapeHtml(r.name) +
+                '</span><span class="mention-sub">' +
+                escapeHtml(r.desc || '') +
+                '</span></span></button>'
+              );
+            })
+            .join(''),
+      );
+    }
+
+    if (sections.length === 0) {
+      slashBar.innerHTML = '<div class="mention-empty">' + (mentionRemoteCache.loading ? '正在检索文件与规则…' : '没有匹配的对话或文件') + '</div>';
+    } else {
+      slashBar.innerHTML = sections.join('');
+    }
+    slashBar.classList.add('mention-mode', 'show');
+  }
+
+  function renderSlashBar(forceMode = false) {
     if (!slashBar) return;
-    const raw = composerInput.value;
-    const trimmed = raw.trim();
-    const shouldShow = forceShow || (trimmed.startsWith('/') && !trimmed.includes(' ') && !trimmed.includes('\n'));
-    if (!shouldShow) {
-      slashBar.classList.remove('show');
+    let tok = detectComposerTrigger();
+    if (!tok && forceMode) {
+      const pos = typeof composerInput.selectionStart === 'number' ? composerInput.selectionStart : (composerInput.value || '').length;
+      tok = { mode: forceMode === 'mention' ? 'mention' : 'slash', start: pos, end: pos, query: '' };
+    }
+    if (!tok) {
+      activePickerToken = null;
+      slashBar.classList.remove('show', 'mention-mode');
       return;
     }
-    const q = trimmed.startsWith('/') ? trimmed.toLowerCase() : '';
-    const matches = SLASH_COMMANDS.filter((c) => !q || c.cmd.startsWith(q));
+    activePickerToken = tok;
+
+    if (tok.mode === 'mention') {
+      fetchRemoteMentions(tok.query, getActiveProjectIdForMentions());
+      renderMentionPickerList(tok.query);
+      return;
+    }
+
+    ensureSlashCommandsLoaded();
+    const q = tok.query;
+    const matches = cachedSlashCommands.filter(
+      (c) => !q || c.cmd.slice(1).toLowerCase().includes(q) || String(c.desc || '').toLowerCase().includes(q),
+    );
     if (matches.length === 0) {
-      slashBar.classList.remove('show');
+      slashBar.classList.remove('show', 'mention-mode');
       return;
     }
+    slashBar.classList.remove('mention-mode');
     slashBar.innerHTML = matches
       .map(
         (c) =>
@@ -3877,7 +4116,7 @@
           '"><strong>' +
           escapeHtml(c.cmd) +
           '</strong><span>' +
-          escapeHtml(c.desc) +
+          escapeHtml(c.desc || '') +
           '</span></button>',
       )
       .join('');
@@ -4520,7 +4759,8 @@
     openSheet(
       '添加附件与功能',
       '<button type="button" class="sheet-item" data-act="start-live-voice"><span class="sheet-item-left"><svg viewBox="0 -960 960 960" fill="currentColor"><g transform="translate(34, -48)"><rect x="167.8" y="-575.2" width="82" height="350" rx="41"/><rect x="359.8" y="-662.7" width="82" height="525" rx="41"/><rect x="551.8" y="-512.7" width="82" height="225" rx="41"/><g transform="translate(724, -718) scale(0.96) translate(-729.61, 729.61)"><path d="M729.61-557.69q-6,0-8-6Q706.38-622 664.19-664.19t-100.5-57.42q-6-2-6-8q0-7 6-8q58.31-15.23 100.5-57.42t57.42-100.5q2-6 8-6q7,0 8,6q15.85,58.31 57.8,100.53t100.12,57.4q6,1 6,8q0,6-6,8q-58.31,15.23-100.5,57.42t-57.42,100.5q-1,6-8,6Z"/></g></g></svg><span>开启实时语音对话（边说边听，随时打断）</span></span></button>' +
-        '<button type="button" class="sheet-item" data-act="show-slash"><span class="sheet-item-left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="16" y1="4" x2="8" y2="20"/></svg><span>插入斜杠快捷指令（/plan、/boost 等）</span></span></button>' +
+        '<button type="button" class="sheet-item" data-act="show-mention"><span class="sheet-item-left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></svg><span>@ 引用历史对话、项目文件或规则</span></span></button>' +
+        '<button type="button" class="sheet-item" data-act="show-slash"><span class="sheet-item-left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="16" y1="4" x2="8" y2="20"/></svg><span>/ 插入斜杠指令与技能（/plan、/swarm 等）</span></span></button>' +
         '<div class="sheet-sep"></div>' +
         '<label for="chat-photo-input" class="sheet-item" data-file-label="chat-photo-input"><span class="sheet-item-left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg><span>相册发图（自动压缩直发）</span></span></label>' +
         '<label for="chat-camera-input" class="sheet-item" data-file-label="chat-camera-input"><span class="sheet-item-left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></svg><span>拍照直发</span></span></label>' +
@@ -5283,13 +5523,53 @@
     btnSend.addEventListener('click', handleSendOrStop);
     btnLoadOlder.addEventListener('click', loadOlderMessages);
 
-    // Slash Command Bar click
+    // Slash Command & @ Mention Picker click
     slashBar.addEventListener('click', (e) => {
+      const mBtn = e.target.closest('[data-mention-idx]');
+      if (mBtn) {
+        const item = activeMentionCandidates[Number(mBtn.dataset.mentionIdx)];
+        if (!item) return;
+        const val = composerInput.value || '';
+        const tok = activePickerToken || detectComposerTrigger();
+        if (tok && tok.mode === 'mention' && tok.end >= tok.start) {
+          const before = val.slice(0, tok.start);
+          const after = val.slice(tok.end);
+          composerInput.value = before + after;
+          const nextPos = before.length;
+          try { composerInput.setSelectionRange(nextPos, nextPos); } catch {}
+        }
+        const dup = state.pendingMentions.some(
+          (x) => x.kind === item.kind && (item.kind === 'conversation' ? x.id === item.id : x.uri === item.uri),
+        );
+        if (!dup && state.pendingMentions.length < 12) {
+          state.pendingMentions.push(item);
+        }
+        activePickerToken = null;
+        slashBar.classList.remove('show', 'mention-mode');
+        saveCurrentDraft();
+        autoResizeComposer();
+        renderComposerPreviews();
+        composerInput.focus();
+        return;
+      }
+
       const chip = e.target.closest('[data-slash-cmd]');
       if (!chip) return;
       const cmd = chip.dataset.slashCmd;
-      const cur = composerInput.value.trim();
-      composerInput.value = cur.startsWith('/') && !cur.includes(' ') ? cmd + ' ' : (cur ? cmd + ' ' + cur : cmd + ' ');
+      const val = composerInput.value || '';
+      const tok = activePickerToken || detectComposerTrigger();
+      if (tok && tok.mode === 'slash' && tok.end >= tok.start) {
+        const before = val.slice(0, tok.start);
+        const after = val.slice(tok.end);
+        const insert = cmd + (after.startsWith(' ') ? '' : ' ');
+        composerInput.value = before + insert + after;
+        const nextPos = before.length + insert.length;
+        try { composerInput.setSelectionRange(nextPos, nextPos); } catch {}
+      } else {
+        const cur = val.trim();
+        composerInput.value = cur ? cmd + ' ' + cur : cmd + ' ';
+      }
+      activePickerToken = null;
       saveCurrentDraft();
       autoResizeComposer();
       renderSlashBar(false);
@@ -5314,6 +5594,7 @@
           text: item.text,
           images: item.images,
           audios: item.audios,
+          mentions: item.mentions || [],
           targetId: state.activeId,
         });
         return;
@@ -5329,6 +5610,7 @@
         composerInput.value = composerInput.value ? item.text + '\n' + composerInput.value : item.text;
         state.pendingImages.push(...item.images);
         state.pendingAudios.push(...item.audios);
+        if (Array.isArray(item.mentions)) state.pendingMentions.push(...item.mentions);
         saveCurrentDraft();
         autoResizeComposer();
         renderComposerPreviews();
@@ -5353,6 +5635,7 @@
     composerInput.addEventListener('compositionend', () => {
       isComposing = false;
       lastCompEndAt = Date.now();
+      renderSlashBar(false);
     });
     composerInput.addEventListener('input', () => {
       saveCurrentDraft();
@@ -5433,6 +5716,13 @@
       }
     });
     composerPreviews.addEventListener('click', (e) => {
+      const rmMention = e.target.closest('[data-rm-mention]');
+      if (rmMention) {
+        state.pendingMentions.splice(Number(rmMention.dataset.rmMention), 1);
+        saveCurrentDraft();
+        renderComposerPreviews();
+        return;
+      }
       const rmImg = e.target.closest('[data-rm-img]');
       if (rmImg) {
         state.pendingImages.splice(Number(rmImg.dataset.rmImg), 1);
@@ -5907,9 +6197,13 @@
       if (act === 'start-live-voice') {
         closeSheet();
         startLiveVoiceCall();
+      } else if (act === 'show-mention') {
+        closeSheet();
+        renderSlashBar('mention');
+        composerInput.focus();
       } else if (act === 'show-slash') {
         closeSheet();
-        renderSlashBar(true);
+        renderSlashBar('slash');
         composerInput.focus();
       } else if (act === 'pick-photo') {
         closeSheet();

@@ -474,6 +474,7 @@ async function main() {
   const mobileApiHandler = createMobileApiHandler({
     getTargetInfo: upstream.getTargetInfo,
     projectScope,
+    projectFilesManager,
   });
   let cachedMobileShell = { key: '', entry: null };
   const getMobileAppShellEntry = async () => {

@@ -213,7 +213,7 @@ export function renderMobileAppHtml({ cssUrl = '/m/app.css', jsUrl = '/m/app.js'
           <button id="btn-plus" type="button" aria-label="添加附件或文件">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           </button>
-          <textarea id="composer-input" rows="1" placeholder="发消息，输入 / 唤出快捷指令…"></textarea>
+          <textarea id="composer-input" rows="1" placeholder="发消息，输入 @ 引用 或 / 指令…"></textarea>
           <button id="btn-mic" type="button" aria-label="录音发送">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
           </button>

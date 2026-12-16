@@ -2095,6 +2095,118 @@ html.kb-open #app-shell {
   background: var(--surface-2);
 }
 
+.slash-bar.mention-mode {
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-height: 248px;
+  gap: 2px;
+  padding: 6px;
+  margin: 0 calc(var(--safe-right) + 12px) 6px calc(var(--safe-left) + 12px);
+  border-radius: 16px;
+  background: var(--surface-glass-strong);
+  border: 0.5px solid var(--border);
+  box-shadow: var(--shadow-float);
+  -webkit-backdrop-filter: blur(22px);
+  backdrop-filter: blur(22px);
+  touch-action: pan-y;
+}
+
+.mention-sec-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--label-3);
+  padding: 6px 10px 3px;
+  letter-spacing: 0.2px;
+}
+
+.mention-row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--label);
+  padding: 8px 10px;
+  border-radius: 11px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mention-row:active,
+.mention-row:hover {
+  background: var(--pill-bg);
+}
+
+.mention-ico {
+  flex-shrink: 0;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.mention-txt {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.mention-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--label);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mention-sub {
+  font-size: 11.5px;
+  color: var(--label-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mention-empty {
+  padding: 12px 10px;
+  font-size: 12.5px;
+  color: var(--label-3);
+  text-align: center;
+}
+
+.mention-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.mention-chip-wrap span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mention-chip-rm {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
 /* ===== Pending / Queued Messages Dock ===== */
 #queue-dock {
   flex-shrink: 0;
