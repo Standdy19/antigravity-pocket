@@ -405,6 +405,10 @@ test('createMobileApiHandler serves boot/SSE/send/interact and enforces Phone B 
     const sendBlocked = await reqJson('POST', '/m/api/send', { cascadeId: FOREIGN_CID, text: '偷发' });
     assert.equal(sendBlocked.status, 403);
 
+    const startedExplicit = await reqJson('POST', '/m/api/start', { model: 'MODEL_PLACEHOLDER_M532' });
+    assert.equal(startedExplicit.status, 200);
+    assert.equal(lastStartBody.requestedModel, 'MODEL_PLACEHOLDER_M532');
+
     const sent = await reqJson('POST', '/m/api/send', {
       text: '新消息',
       model: 'MODEL_PLACEHOLDER_M532',
@@ -413,6 +417,7 @@ test('createMobileApiHandler serves boot/SSE/send/interact and enforces Phone B 
     assert.equal(sent.status, 200);
     assert.equal(sent.json.cascadeId, NEW_CID);
     assert.equal(lastStartBody.projectEnvConfig.projectId, TARGET_PROJ);
+    assert.equal(lastStartBody.requestedModel, 'MODEL_PLACEHOLDER_M532');
     assert.equal(lastSendBody.cascadeId, NEW_CID);
     assert.equal(lastSendBody.media.length, 1);
     assert.equal(lastSendBody.cascadeConfig.plannerConfig.planModel, 'MODEL_PLACEHOLDER_M532');
