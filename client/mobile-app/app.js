@@ -84,6 +84,7 @@
     view: 'list', // 'list' | 'folder' | 'chat'
     activeId: '', // '' = new chat draft
     draftsByConvo: new Map(), // cid ('__new__' or uuid) -> text
+    mediaDraftsByConvo: new Map(), // cid ('__new__' or uuid) -> { images: [], audios: [] }
     convo: {
       id: '',
       trajectoryId: '',
@@ -1268,10 +1269,12 @@
     const key = draftKeyFor(cid);
     const saved = (state.draftsByConvo.get(key) || '').trim();
     if (saved) return saved.replace(/\s+/g, ' ').slice(0, 40);
-    if ((cid || '') === (state.activeId || '')) {
-      if (state.pendingImages.length > 0) return '待发 ' + state.pendingImages.length + ' 张图片';
-      if (state.pendingAudios.length > 0) return '待发语音消息';
-    }
+    const media =
+      key === draftKeyFor(state.activeId)
+        ? { images: state.pendingImages, audios: state.pendingAudios }
+        : state.mediaDraftsByConvo.get(key);
+    if (media?.images?.length > 0) return '待发 ' + media.images.length + ' 张图片';
+    if (media?.audios?.length > 0) return '待发语音消息';
     if (cid) {
       const q = state.queuedByConvo.get(cid);
       if (q && q.length > 0) return '待发送 ' + q.length + ' 条';
@@ -1286,9 +1289,14 @@
 
   function clearConvoDraft(cid) {
     const key = draftKeyFor(cid);
-    const existed = state.draftsByConvo.delete(key);
-    if (existed) {
-      persistDraftsToStorage();
+    const existedText = state.draftsByConvo.delete(key);
+    const existedMedia = state.mediaDraftsByConvo.delete(key);
+    if (key === draftKeyFor(state.activeId)) {
+      state.pendingImages = [];
+      state.pendingAudios = [];
+    }
+    if (existedText) persistDraftsToStorage();
+    if (existedText || existedMedia) {
       notifyDraftListChange(true);
     }
   }
@@ -2369,16 +2377,34 @@
     const next = val.trim();
     if (next) state.draftsByConvo.set(k, val);
     else state.draftsByConvo.delete(k);
-    if (prev !== next) {
-      persistDraftsToStorage();
-      notifyDraftListChange(Boolean(prev) !== Boolean(next));
+
+    const prevMedia = state.mediaDraftsByConvo.get(k);
+    const prevMediaSig = prevMedia ? `${prevMedia.images.length}:${prevMedia.audios.length}` : '0:0';
+    const nextMediaSig = `${state.pendingImages.length}:${state.pendingAudios.length}`;
+    if (state.pendingImages.length > 0 || state.pendingAudios.length > 0) {
+      state.mediaDraftsByConvo.set(k, {
+        images: state.pendingImages.slice(),
+        audios: state.pendingAudios.slice(),
+      });
+    } else {
+      state.mediaDraftsByConvo.delete(k);
+    }
+
+    if (prev !== next) persistDraftsToStorage();
+    if (prev !== next || prevMediaSig !== nextMediaSig) {
+      notifyDraftListChange(Boolean(prev) !== Boolean(next) || (prevMediaSig === '0:0') !== (nextMediaSig === '0:0'));
     }
   }
 
   function restoreCurrentDraft(cid) {
-    composerInput.value = state.draftsByConvo.get(draftKeyFor(cid)) || '';
+    const k = draftKeyFor(cid);
+    composerInput.value = state.draftsByConvo.get(k) || '';
+    const media = state.mediaDraftsByConvo.get(k);
+    state.pendingImages = media ? media.images.slice() : [];
+    state.pendingAudios = media ? media.audios.slice() : [];
     autoResizeComposer();
     renderSlashBar();
+    renderComposerPreviews();
   }
 
   // ===== Navigation (3-Layer Push / Pop + Deep Links) =====
@@ -2964,9 +2990,12 @@
 
     if (!hasPayload) return;
 
+    const originId = state.activeId;
+    const originKey = draftKeyFor(originId);
+
     // Clear composer & saved draft right away
     composerInput.value = '';
-    clearConvoDraft(state.activeId);
+    clearConvoDraft(originId);
     autoResizeComposer();
     renderSlashBar();
     state.pendingImages = [];
@@ -2974,29 +3003,40 @@
     renderComposerPreviews();
 
     // If AI is currently running in an existing conversation -> queue into Pending / 待发送!
-    if (isRunning && state.activeId) {
-      const qList = state.queuedByConvo.get(state.activeId) || [];
+    if (isRunning && originId) {
+      const qList = state.queuedByConvo.get(originId) || [];
       qList.push({
         id: 'q-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
         text,
         images,
         audios,
       });
-      state.queuedByConvo.set(state.activeId, qList);
+      state.queuedByConvo.set(originId, qList);
       renderQueueDock();
       updateSendButton();
       showToast('已加入待发送，回复完成后自动发出');
       return;
     }
 
-    const ok = await dispatchMessagePayload({ text, images, audios, targetId: state.activeId });
+    const ok = await dispatchMessagePayload({ text, images, audios, targetId: originId });
     if (!ok) {
-      composerInput.value = text;
-      state.pendingImages = images;
-      state.pendingAudios = audios;
-      saveCurrentDraft();
-      autoResizeComposer();
-      renderComposerPreviews();
+      if (draftKeyFor(state.activeId) === originKey) {
+        composerInput.value = text;
+        state.pendingImages = images;
+        state.pendingAudios = audios;
+        saveCurrentDraft();
+        autoResizeComposer();
+        renderComposerPreviews();
+      } else {
+        if (text) {
+          state.draftsByConvo.set(originKey, text);
+          persistDraftsToStorage();
+        }
+        if (images.length > 0 || audios.length > 0) {
+          state.mediaDraftsByConvo.set(originKey, { images, audios });
+        }
+        notifyDraftListChange(true);
+      }
     }
   }
 
@@ -3251,6 +3291,7 @@
       } catch {
         rec = new MediaRecorder(voiceStream);
       }
+      const voiceOriginKey = draftKeyFor(state.activeId);
       voiceRec = rec;
       voiceStartAt = Date.now();
       rec.ondataavailable = (ev) => {
@@ -3272,9 +3313,18 @@
           const dataUrl = String(reader.result || '');
           const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
           if (!base64) return;
-          state.pendingAudios.push({ mimeType: mime, dataBase64: base64, durationSeconds });
-          renderComposerPreviews();
-          handleSendOrStop();
+          const audItem = { mimeType: mime, dataBase64: base64, durationSeconds };
+          if (draftKeyFor(state.activeId) === voiceOriginKey) {
+            state.pendingAudios.push(audItem);
+            saveCurrentDraft();
+            renderComposerPreviews();
+            handleSendOrStop();
+          } else {
+            const entry = state.mediaDraftsByConvo.get(voiceOriginKey) || { images: [], audios: [] };
+            entry.audios.push(audItem);
+            state.mediaDraftsByConvo.set(voiceOriginKey, entry);
+            notifyDraftListChange(true);
+          }
         };
         reader.readAsDataURL(blob);
       };
@@ -3834,8 +3884,16 @@
     slashBar.classList.add('show');
   }
 
+  let pendingPickerDraftKey = '';
+
   async function handlePickedChatFiles(fileList) {
-    const remainingSlots = Math.max(0, 8 - state.pendingImages.length);
+    const targetKey = pendingPickerDraftKey || draftKeyFor(state.activeId);
+    pendingPickerDraftKey = '';
+    const existingCount =
+      draftKeyFor(state.activeId) === targetKey
+        ? state.pendingImages.length
+        : (state.mediaDraftsByConvo.get(targetKey)?.images?.length || 0);
+    const remainingSlots = Math.max(0, 8 - existingCount);
     const files = Array.from(fileList || []).slice(0, remainingSlots);
     if (files.length === 0) {
       if ((fileList?.length || 0) > 0) showToast('最多一次附加 8 张图片，大图/多图请用「项目文件直传」');
@@ -3848,16 +3906,24 @@
     for (const f of files) {
       try {
         const compressed = await compressImageFile(f);
-        state.pendingImages.push(compressed);
+        if (draftKeyFor(state.activeId) === targetKey) {
+          state.pendingImages.push(compressed);
+          saveCurrentDraft();
+          renderComposerPreviews();
+        } else {
+          const entry = state.mediaDraftsByConvo.get(targetKey) || { images: [], audios: [] };
+          entry.images.push(compressed);
+          state.mediaDraftsByConvo.set(targetKey, entry);
+          notifyDraftListChange(true);
+        }
         okCount++;
-        renderComposerPreviews();
       } catch (err) {
         lastErr = err?.message || '未知错误';
       } finally {
         state.processingImages = Math.max(0, state.processingImages - 1);
       }
     }
-    renderComposerPreviews();
+    if (draftKeyFor(state.activeId) === targetKey) renderComposerPreviews();
     if (okCount === files.length) {
       showToast('已添加 ' + okCount + ' 张图片', 1800);
     } else if (okCount > 0) {
@@ -3870,6 +3936,7 @@
   function pickChatImages(capture = false) {
     const inp = $(capture ? 'chat-camera-input' : 'chat-photo-input');
     if (!inp) return;
+    pendingPickerDraftKey = draftKeyFor(state.activeId);
     inp.value = '';
     inp.click();
   }
@@ -5262,6 +5329,7 @@
         composerInput.value = composerInput.value ? item.text + '\n' + composerInput.value : item.text;
         state.pendingImages.push(...item.images);
         state.pendingAudios.push(...item.audios);
+        saveCurrentDraft();
         autoResizeComposer();
         renderComposerPreviews();
         composerInput.focus();
@@ -5368,12 +5436,14 @@
       const rmImg = e.target.closest('[data-rm-img]');
       if (rmImg) {
         state.pendingImages.splice(Number(rmImg.dataset.rmImg), 1);
+        saveCurrentDraft();
         renderComposerPreviews();
         return;
       }
       const rmAud = e.target.closest('[data-rm-aud]');
       if (rmAud) {
         state.pendingAudios.splice(Number(rmAud.dataset.rmAud), 1);
+        saveCurrentDraft();
         renderComposerPreviews();
       }
     });
@@ -5803,8 +5873,10 @@
           });
           state.summaries.delete(id);
           clearUnreadState(id);
+          clearConvoDraft(id);
           if (state.activeId === id) {
             resetActiveConvo('');
+            restoreCurrentDraft('');
             renderChatHeader();
             renderChat();
           }
@@ -5818,7 +5890,11 @@
 
       const fileLbl = e.target.closest('[data-file-label]');
       if (fileLbl) {
-        const targetInp = $(fileLbl.dataset.fileLabel);
+        const lblTarget = fileLbl.dataset.fileLabel;
+        if (lblTarget === 'chat-photo-input' || lblTarget === 'chat-camera-input') {
+          pendingPickerDraftKey = draftKeyFor(state.activeId);
+        }
+        const targetInp = $(lblTarget);
         if (targetInp) targetInp.value = '';
         // Delay closing sheet slightly so iOS WebKit completes native <label for="..."> picker activation
         setTimeout(closeSheet, 160);

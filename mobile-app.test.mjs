@@ -50,6 +50,7 @@ test('MOBILE_APP_JS parses cleanly, stays ultra-lightweight, and renders valid s
   assert.ok(html.includes('id="pf-files-input"'), 'Expected persistent DOM project files input');
   assert.ok(html.includes('id="btn-split-toggle"'), 'Expected iPadOS Stage Manager split sidebar toggle');
   assert.ok(MOBILE_APP_JS.includes('renderRingGaugeHtml'), 'Expected SVG circular ring quota renderer');
+  assert.ok(MOBILE_APP_JS.includes('mediaDraftsByConvo'), 'Expected per-conversation pending media drafts isolation');
 });
 
 test('normalizeSummary, normalizeStep, and normalizeStateUpdate produce slim accurate mobile records', () => {
