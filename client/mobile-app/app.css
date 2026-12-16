@@ -3665,3 +3665,234 @@ html.ipad-split.sidebar-collapsed #toast {
     border-radius: 999px;
   }
 }
+
+/* ===== Office & PDF Mobile Preview ===== */
+.office-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 0.5px solid var(--border-subtle);
+}
+
+.office-meta {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--label-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.office-dl-btn {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 0.5px solid var(--border);
+  background: var(--pill-bg);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.office-dl-btn.primary {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: transparent;
+  padding: 10px 18px;
+  font-size: 14px;
+}
+
+.office-docx {
+  background: var(--surface);
+  border: 0.5px solid var(--border-subtle);
+  border-radius: 14px;
+  padding: 16px;
+  color: var(--label);
+  line-height: 1.65;
+  font-size: 15px;
+}
+
+.office-h {
+  margin: 14px 0 8px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.office-h:first-child {
+  margin-top: 0;
+}
+
+.office-p {
+  margin: 0 0 10px;
+  word-break: break-word;
+}
+
+.office-p.bold {
+  font-weight: 700;
+}
+
+.office-li {
+  padding-left: 4px;
+  margin: 4px 0;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.office-sheet-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 10px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.office-sheet-tab {
+  flex-shrink: 0;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 0.5px solid var(--border-subtle);
+  background: var(--surface);
+  color: var(--label-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.office-sheet-tab.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.office-sheet-pane {
+  display: none;
+}
+
+.office-sheet-pane.active {
+  display: block;
+}
+
+.office-table-wrap {
+  width: 100%;
+  overflow: auto;
+  max-height: 70vh;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 12px;
+  border: 0.5px solid var(--border-subtle);
+  background: var(--surface);
+  margin: 8px 0;
+}
+
+.office-table {
+  border-collapse: collapse;
+  width: max-content;
+  min-width: 100%;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--label);
+}
+
+.office-table th,
+.office-table td {
+  padding: 7px 10px;
+  border: 0.5px solid var(--border-subtle);
+  text-align: left;
+  vertical-align: top;
+  max-width: 260px;
+  word-break: break-word;
+}
+
+.office-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-2);
+  font-weight: 700;
+}
+
+.office-table tbody tr:nth-child(even) td {
+  background: rgba(128, 128, 136, 0.05);
+}
+
+.office-slide-card {
+  background: var(--surface);
+  border: 0.5px solid var(--border-subtle);
+  border-radius: 14px;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+
+.office-slide-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.office-slide-num {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.office-slide-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--label);
+}
+
+.office-notes {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 0.5px dashed var(--border);
+  font-size: 12.5px;
+  color: var(--label-2);
+}
+
+.office-pdf-tip,
+.office-trunc,
+.office-empty {
+  font-size: 12.5px;
+  color: var(--label-2);
+  padding: 8px 10px;
+  text-align: center;
+}
+
+.office-pdf-frame {
+  width: 100%;
+  height: calc(100vh - 180px);
+  min-height: 420px;
+  border: 0.5px solid var(--border-subtle);
+  border-radius: 12px;
+  background: #ffffff;
+}
+
+.office-legacy-card {
+  background: var(--surface);
+  border: 0.5px solid var(--border-subtle);
+  border-radius: 16px;
+  padding: 28px 20px;
+  text-align: center;
+}
+
+.office-legacy-title {
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 8px;
+  word-break: break-all;
+}
+
+.office-legacy-desc {
+  font-size: 13.5px;
+  color: var(--label-2);
+  margin-bottom: 18px;
+  line-height: 1.55;
+}

@@ -2075,9 +2075,20 @@
                   chips.push('<span class="attach-chip">💬 @' + escapeHtml(a.name) + '</span>');
                   continue;
                 }
-                const readable = a.uri && /\.(?:md|markdown|mdx|txt|json|csv|log|ya?ml|html|js|mjs|ts|py|sql)$/i.test(a.name || '');
+                const readable =
+                  a.uri &&
+                  /\.(?:md|markdown|mdx|txt|json|csv|log|ya?ml|html|js|mjs|ts|py|sql|docx?|xlsx?|pptx?|pdf)$/i.test(a.name || '');
                 if (readable) {
-                  chips.push('<button type="button" class="attach-chip clickable" data-artifact-uri="' + escapeHtml(a.uri) + '">📄 ' + escapeHtml(a.name) + ' ›</button>');
+                  const ic = /\.docx?$/i.test(a.name || '')
+                    ? '📘 '
+                    : /\.xlsx?$/i.test(a.name || '')
+                      ? '📗 '
+                      : /\.pptx?$/i.test(a.name || '')
+                        ? '📙 '
+                        : /\.pdf$/i.test(a.name || '')
+                          ? '📕 '
+                          : '📄 ';
+                  chips.push('<button type="button" class="attach-chip clickable" data-artifact-uri="' + escapeHtml(a.uri) + '">' + ic + escapeHtml(a.name) + ' ›</button>');
                 } else {
                   chips.push('<span class="attach-chip">📎 ' + escapeHtml(a.name) + '</span>');
                 }
@@ -5020,14 +5031,14 @@
           info.textContent = '✓ ' + res.file.relPath + ' (' + formatBytes(res.file.size) + ')';
           const acts = document.createElement('div');
           acts.style.cssText = 'display:flex;gap:5px;flex-shrink:0';
-          if (/\.(?:md|markdown|mdx|txt|json|csv|log|ya?ml)$/i.test(res.file.relPath || '')) {
+          if (/\.(?:md|markdown|mdx|txt|json|csv|log|ya?ml|docx?|xlsx?|pptx?|pdf)$/i.test(res.file.relPath || '')) {
             const rdBtn = document.createElement('button');
             rdBtn.type = 'button';
             rdBtn.className = 'md-mini-btn';
             rdBtn.style.color = 'var(--accent)';
             rdBtn.dataset.pfRead = res.file.relPath;
             rdBtn.dataset.pfReadName = res.file.name || res.file.relPath.split('/').pop();
-            rdBtn.textContent = '阅读';
+            rdBtn.textContent = /\.(?:docx?|xlsx?|pptx?|pdf)$/i.test(res.file.relPath || '') ? '预览' : '阅读';
             acts.appendChild(rdBtn);
           }
           const cpBtn = document.createElement('button');
@@ -5091,6 +5102,7 @@
                 const dlUrl =
                   '/relay-files/download?root=' + encodeURIComponent(pfRootId) + '&path=' + encodeURIComponent(en.relPath);
                 const canRead = /\.(?:md|markdown|mdx|txt|json|jsonl|csv|log|ya?ml|xml|html|css|js|mjs|ts|py|sql|sh|ps1)$/i.test(en.name || '') && (en.size || 0) <= 2 * 1024 * 1024;
+                const canOffice = /\.(?:docx?|xlsx?|pptx?|pdf)$/i.test(en.name || '') && (en.size || 0) <= 30 * 1024 * 1024;
                 const isImgFile = /\.(?:png|jpe?g|webp|gif)$/i.test(en.name || '') && (en.size || 0) <= 20 * 1024 * 1024;
                 return (
                   '<div class="pf-row">' +
@@ -5099,8 +5111,8 @@
                     '<div class="pf-row-sub">' + formatBytes(en.size) + '</div>' +
                     '</div>' +
                     '<div style="display:flex;gap:5px;flex-shrink:0">' +
-                    (canRead
-                      ? '<button type="button" class="md-mini-btn" style="color:var(--accent)" data-pf-read="' + escapeHtml(en.relPath) + '" data-pf-read-name="' + escapeHtml(en.name) + '">阅读</button>'
+                    (canRead || canOffice
+                      ? '<button type="button" class="md-mini-btn" style="color:var(--accent)" data-pf-read="' + escapeHtml(en.relPath) + '" data-pf-read-name="' + escapeHtml(en.name) + '">' + (canOffice ? '预览' : '阅读') + '</button>'
                       : isImgFile
                         ? '<button type="button" class="md-mini-btn" style="color:var(--accent)" data-pf-preview-img="' + escapeHtml(dlUrl) + '" data-pf-preview-name="' + escapeHtml(en.name) + '">预览</button>'
                         : '') +
@@ -5145,6 +5157,166 @@
     );
   }
 
+  function renderOfficeBarHtml(metaText, data, btnText = '打开 / 下载') {
+    const dl = data.downloadUrl || data.inlineUrl || '';
+    return (
+      '<div class="office-bar"><span class="office-meta">' +
+      escapeHtml(metaText) +
+      '</span>' +
+      (dl
+        ? '<button type="button" class="office-dl-btn" data-office-dl="' +
+          escapeHtml(dl) +
+          '" data-office-name="' +
+          escapeHtml(data.name || 'file') +
+          '" data-office-size="' +
+          (data.size || 0) +
+          '">' +
+          escapeHtml(btnText) +
+          '</button>'
+        : '') +
+      '</div>'
+    );
+  }
+
+  function renderOfficeTableHtml(rows, isWord = false) {
+    if (!rows || !rows.length) return '<div class="office-empty">空工作表</div>';
+    const cellHtml = (c, tag) => {
+      const txt = isWord ? c.text || '' : c ?? '';
+      const cs = isWord && c.colspan > 1 ? ' colspan="' + c.colspan + '"' : '';
+      return '<' + tag + cs + '>' + escapeHtml(String(txt)).replace(/\n/g, '<br>') + '</' + tag + '>';
+    };
+    const head = '<thead><tr>' + rows[0].map((c) => cellHtml(c, 'th')).join('') + '</tr></thead>';
+    const body =
+      rows.length > 1
+        ? '<tbody>' + rows.slice(1).map((r) => '<tr>' + r.map((c) => cellHtml(c, 'td')).join('') + '</tr>').join('') + '</tbody>'
+        : '';
+    return '<div class="office-table-wrap"><table class="office-table">' + head + body + '</table></div>';
+  }
+
+  function renderArtifactDataHtml(data) {
+    const kind = data?.kind || 'text';
+    const sizeStr = data?.size ? ' · ' + formatBytes(data.size) : '';
+    if (kind === 'docx') {
+      const blocks = Array.isArray(data.blocks) ? data.blocks : [];
+      const body = blocks.length
+        ? blocks
+            .map((b) => {
+              if (b.type === 'heading') {
+                const lv = Math.min(4, Math.max(1, Number(b.level) || 2));
+                return '<h' + lv + ' class="office-h">' + escapeHtml(b.text || '') + '</h' + lv + '>';
+              }
+              if (b.type === 'list') return '<div class="office-li">• ' + escapeHtml(b.text || '').replace(/\n/g, '<br>') + '</div>';
+              if (b.type === 'table') return renderOfficeTableHtml(b.rows, true);
+              return '<p class="office-p' + (b.bold ? ' bold' : '') + '">' + escapeHtml(b.text || '').replace(/\n/g, '<br>') + '</p>';
+            })
+            .join('')
+        : '<div class="office-empty">未检测到正文文字内容（可能是纯图片文档，请点右上角打开原文件查看）</div>';
+      return (
+        renderOfficeBarHtml('📘 Word 文档' + sizeStr, data) +
+        '<div class="office-docx">' +
+        body +
+        (data.truncated ? '<div class="office-trunc">文档较长，仅展示前 600 段，完整内容请点上方「打开 / 下载」</div>' : '') +
+        '</div>'
+      );
+    }
+    if (kind === 'xlsx') {
+      const sheets = Array.isArray(data.sheets) ? data.sheets : [];
+      const tabs =
+        sheets.length > 1
+          ? '<div class="office-sheet-tabs">' +
+            sheets
+              .map(
+                (s, i) =>
+                  '<button type="button" class="office-sheet-tab' +
+                  (i === 0 ? ' active' : '') +
+                  '" data-sheet-idx="' +
+                  i +
+                  '">' +
+                  escapeHtml(s.name || 'Sheet' + (i + 1)) +
+                  '</button>',
+              )
+              .join('') +
+            '</div>'
+          : '';
+      const panes = sheets
+        .map(
+          (s, i) =>
+            '<div class="office-sheet-pane' +
+            (i === 0 ? ' active' : '') +
+            '" data-sheet-pane="' +
+            i +
+            '">' +
+            renderOfficeTableHtml(s.rows, false) +
+            (s.truncated
+              ? '<div class="office-trunc">共 ' + s.totalRows + ' 行，当前展示前 ' + s.rows.length + ' 行；完整表格请点上方「打开 / 下载」</div>'
+              : '') +
+            '</div>',
+        )
+        .join('');
+      return renderOfficeBarHtml('📗 Excel 表格 · ' + sheets.length + ' 个工作表' + sizeStr, data) + tabs + panes;
+    }
+    if (kind === 'pptx') {
+      const slides = Array.isArray(data.slides) ? data.slides : [];
+      const cards = slides
+        .map((sl) => {
+          const paras = (sl.paragraphs || []).map((p) => '<div class="office-li">• ' + escapeHtml(p) + '</div>').join('');
+          const tbls = (sl.tables || []).map((t) => renderOfficeTableHtml(t, false)).join('');
+          const notes = sl.notes ? '<div class="office-notes">备注：' + escapeHtml(sl.notes).replace(/\n/g, '<br>') + '</div>' : '';
+          return (
+            '<div class="office-slide-card">' +
+            '<div class="office-slide-head"><span class="office-slide-num">P' +
+            sl.index +
+            '</span><span class="office-slide-title">' +
+            escapeHtml(sl.title || '第 ' + sl.index + ' 页') +
+            '</span></div>' +
+            (paras || tbls ? paras + tbls : '<div class="office-empty">本页以图形/视觉排版为主</div>') +
+            notes +
+            '</div>'
+          );
+        })
+        .join('');
+      return (
+        renderOfficeBarHtml('📙 PPT 演示文稿 · ' + (data.totalSlides || slides.length) + ' 页' + sizeStr, data) +
+        cards +
+        (data.truncated ? '<div class="office-trunc">仅展示前 ' + slides.length + ' 页，完整版请点上方「打开 / 下载」</div>' : '')
+      );
+    }
+    if (kind === 'pdf') {
+      const src = data.inlineUrl || data.downloadUrl || '';
+      return (
+        renderOfficeBarHtml('📕 PDF 文档' + sizeStr, data, 'iOS 快速查看 / 下载') +
+        '<div class="office-pdf-tip">提示：如手机端内嵌仅显示首页，点右上角「iOS 快速查看 / 下载」即可原生多页缩放翻阅</div>' +
+        (src ? '<iframe class="office-pdf-frame" src="' + escapeHtml(src) + '" title="PDF"></iframe>' : '')
+      );
+    }
+    if (kind === 'legacy-office') {
+      const dl = data.downloadUrl || data.inlineUrl || '';
+      const msg = data.parseError
+        ? '该文档可能已加密或含特殊封装（' + data.parseError + '），暂不支持直接网页拆解。'
+        : '该文件为旧版二进制 Office 格式（' + (data.ext || '') + '），点下方按钮直接调用系统原生预览或保存查看。';
+      return (
+        '<div class="office-legacy-card">' +
+        '<div class="office-legacy-title">📂 ' +
+        escapeHtml(data.name || 'Office 文档') +
+        '</div>' +
+        '<div class="office-legacy-desc">' +
+        escapeHtml(msg) +
+        '</div>' +
+        (dl
+          ? '<button type="button" class="office-dl-btn primary" data-office-dl="' +
+            escapeHtml(dl) +
+            '" data-office-name="' +
+            escapeHtml(data.name || 'file') +
+            '" data-office-size="' +
+            (data.size || 0) +
+            '">用系统原生预览 / 下载原文件</button>'
+          : '') +
+        '</div>'
+      );
+    }
+    return renderReadableDocHtml(data?.name || '', data?.content || '', Boolean(data?.isMarkdown));
+  }
+
   async function openArtifactReader(uri) {
     if (!uri) return;
     openReader('正在加载文档…', '<div style="padding:24px;text-align:center;color:var(--label-2)">读取中…</div>');
@@ -5155,7 +5327,7 @@
         (state.activeId ? '&cascadeId=' + encodeURIComponent(state.activeId) : '');
       const data = await apiJson(qs);
       const name = data.name || '文档阅读';
-      openReader(name, renderReadableDocHtml(name, data.content || '', Boolean(data.isMarkdown)), data.content || '');
+      openReader(name, renderArtifactDataHtml(data), data.plainText || data.content || '');
     } catch (err) {
       readerContent.innerHTML = '<div style="color:var(--red);padding:16px">无法打开文档：' + escapeHtml(err.message) + '</div>';
     }
@@ -5166,13 +5338,10 @@
     const name = fileName || relPath.split('/').pop() || '文档阅读';
     openReader(name, '<div style="padding:24px;text-align:center;color:var(--label-2)">读取中…</div>');
     try {
-      const r = await fetch(
-        '/relay-files/download?root=' + encodeURIComponent(pfRootId) + '&path=' + encodeURIComponent(relPath),
-        { credentials: 'same-origin', cache: 'no-store' },
+      const data = await apiJson(
+        '/m/api/artifact?root=' + encodeURIComponent(pfRootId) + '&path=' + encodeURIComponent(relPath),
       );
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const text = await r.text();
-      openReader(name, renderReadableDocHtml(name, text, /\.(?:md|markdown|mdx)$/i.test(name)), text);
+      openReader(data.name || name, renderArtifactDataHtml(data), data.plainText || data.content || '');
     } catch (err) {
       readerContent.innerHTML = '<div style="color:var(--red);padding:16px">读取失败：' + escapeHtml(err.message) + '</div>';
     }
@@ -5222,7 +5391,8 @@
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const blob = await r.blob();
         const ext = (name.split('.').pop() || '').toLowerCase();
-        const fileObj = typeof File === 'function' ? new File([blob], name, { type: blob.type || (ext === 'png' ? 'image/png' : 'image/jpeg') }) : null;
+        const fallbackMime = ext === 'png' ? 'image/png' : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 'application/octet-stream';
+        const fileObj = typeof File === 'function' ? new File([blob], name, { type: blob.type || fallbackMime }) : null;
         if (fileObj && navigator.canShare && navigator.canShare({ files: [fileObj] })) {
           try {
             await navigator.share({ files: [fileObj], title: name });
@@ -6302,6 +6472,19 @@
     $('reader-copy').addEventListener('click', async () => {
       const ok = await copyText(readerContent.dataset.copyText || '');
       showToast(ok ? '已复制全文' : '复制失败');
+    });
+    readerContent.addEventListener('click', (e) => {
+      const tab = e.target.closest('[data-sheet-idx]');
+      if (tab) {
+        const idx = tab.dataset.sheetIdx;
+        readerContent.querySelectorAll('.office-sheet-tab').forEach((el) => el.classList.toggle('active', el.dataset.sheetIdx === idx));
+        readerContent.querySelectorAll('.office-sheet-pane').forEach((el) => el.classList.toggle('active', el.dataset.sheetPane === idx));
+        return;
+      }
+      const dlBtn = e.target.closest('[data-office-dl]');
+      if (dlBtn) {
+        saveFileSafeForPwa(dlBtn.dataset.officeDl, dlBtn.dataset.officeName || '', Number(dlBtn.dataset.officeSize || 0));
+      }
     });
     const closeLightbox = () => {
       imgLightbox.classList.remove('open');

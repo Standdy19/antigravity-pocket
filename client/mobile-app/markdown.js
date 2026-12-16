@@ -54,15 +54,25 @@
       return alt || '';
     });
 
-    // Links: [text](url) — supports ALL local .md / readable docs + ALL local images + web links
-    const READABLE_LINK_RE = /\.(?:md|markdown|mdx|txt|json|jsonl|csv|tsv|log|yaml|yml|toml|ini|xml|html|htm|css|sql|js|mjs|cjs|ts|tsx|jsx|py|sh|ps1|bat)(?:#.*)?$/i;
+    // Links: [text](url) — supports ALL local .md / readable docs / Office / PDF + ALL local images + web links
+    const READABLE_LINK_RE = /\.(?:md|markdown|mdx|txt|json|jsonl|csv|tsv|log|yaml|yml|toml|ini|xml|html|htm|css|sql|js|mjs|cjs|ts|tsx|jsx|py|sh|ps1|bat|docx?|xlsx?|pptx?|pdf)(?:#.*)?$/i;
     s = s.replace(/\[([^\]]+)\]\(([^)\n]+)\)/g, (_, label, url) => {
       const cleanUrl = url.trim().replace(/&amp;/g, '&');
       const isLocalRef = /^file:\/\//i.test(cleanUrl) || /^[a-zA-Z]:[\\/]/.test(cleanUrl);
       if (isLocalRef) {
         const noHash = cleanUrl.split('#')[0];
         if (READABLE_LINK_RE.test(cleanUrl)) {
-          const icon = /\.mdx?$|\.markdown$/i.test(noHash) ? '📄 ' : '📝 ';
+          const icon = /\.docx?$/i.test(noHash)
+            ? '📘 '
+            : /\.xlsx?$/i.test(noHash)
+              ? '📗 '
+              : /\.pptx?$/i.test(noHash)
+                ? '📙 '
+                : /\.pdf$/i.test(noHash)
+                  ? '📕 '
+                  : /\.mdx?$|\.markdown$/i.test(noHash)
+                    ? '📄 '
+                    : '📝 ';
           return (
             '<a href="#" class="md-file-link" data-artifact-uri="' +
             escapeHtml(noHash) +

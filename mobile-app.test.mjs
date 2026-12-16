@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
 
@@ -10,6 +14,8 @@ import {
   normalizeStep,
   normalizeSummary,
 } from './lib/mobile-api.mjs';
+import { parseOfficePreview } from './lib/office-preview.mjs';
+import { createProjectFilesManager } from './lib/project-files.mjs';
 import { createProjectScope } from './lib/project-scope.mjs';
 import { attachUpgradeHandler } from './lib/ws-upgrade.mjs';
 import {
@@ -22,8 +28,8 @@ import {
 
 test('MOBILE_APP_JS parses cleanly, stays ultra-lightweight, and renders valid shell & manifest', () => {
   assert.doesNotThrow(() => new vm.Script(MOBILE_APP_JS, { filename: 'mobile-app.js' }));
-  assert.ok(Buffer.byteLength(MOBILE_APP_JS, 'utf8') < 280 * 1024, 'Expected MOBILE_APP_JS raw < 280 KB');
-  assert.ok(zlib.brotliCompressSync(Buffer.from(MOBILE_APP_JS)).length < 56 * 1024, 'Expected MOBILE_APP_JS brotli < 56 KB');
+  assert.ok(Buffer.byteLength(MOBILE_APP_JS, 'utf8') < 292 * 1024, 'Expected MOBILE_APP_JS raw < 292 KB');
+  assert.ok(zlib.brotliCompressSync(Buffer.from(MOBILE_APP_JS)).length < 58 * 1024, 'Expected MOBILE_APP_JS brotli < 58 KB');
   assert.ok(Buffer.byteLength(MOBILE_APP_CSS, 'utf8') < 76 * 1024, 'Expected MOBILE_APP_CSS raw < 76 KB');
   assert.ok(zlib.brotliCompressSync(Buffer.from(MOBILE_APP_CSS)).length < 16 * 1024, 'Expected MOBILE_APP_CSS brotli < 16 KB');
 
@@ -599,5 +605,185 @@ test('normalizeSummary hides workflow/subagent child trajectories and attachUpgr
     assert.equal(foreignStatus, 403, 'Expected foreign conversation_id on /voice/ws to be 403');
   } finally {
     await new Promise((r) => relaySrv.close(r));
+  }
+});
+
+function buildMinimalZip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(entries)) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const raw = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+    const comp = zlib.deflateRawSync(raw);
+
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(8, 8);
+    lh.writeUInt32LE(comp.length, 18);
+    lh.writeUInt32LE(raw.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    locals.push(lh, nameBuf, comp);
+
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(8, 10);
+    ch.writeUInt32LE(comp.length, 20);
+    ch.writeUInt32LE(raw.length, 24);
+    ch.writeUInt16LE(nameBuf.length, 28);
+    ch.writeUInt32LE(offset, 42);
+    centrals.push(ch, nameBuf);
+
+    offset += lh.length + nameBuf.length + comp.length;
+  }
+  const cdBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(Object.keys(entries).length, 8);
+  eocd.writeUInt16LE(Object.keys(entries).length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+test('Office & PDF preview parses .docx/.xlsx/.pptx/.pdf cleanly and enforces projectScope isolation', async () => {
+  const docxBuf = buildMinimalZip({
+    'word/document.xml':
+      '<w:document><w:body>' +
+      '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>季度汇报</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>第一段正文 &amp; 要点</w:t></w:r></w:p>' +
+      '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>进度</w:t></w:r></w:p></w:tc></w:tr>' +
+      '<w:tr><w:tc><w:p><w:r><w:t>移动预览</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100%</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
+      '</w:body></w:document>',
+  });
+  const xlsxBuf = buildMinimalZip({
+    'xl/sharedStrings.xml':
+      '<sst><si><t>姓名</t></si><si><t>评分</t></si><si><t>张三</t></si><si><t>备注</t></si></sst>',
+    'xl/workbook.xml':
+      '<workbook><sheets><sheet name="评分明细" r:id="rId1"/><sheet name="汇总" r:id="rId2"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels':
+      '<Relationships>' +
+      '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>' +
+      '<Relationship Id="rId2" Target="/xl/worksheets/sheet2.xml"/>' +
+      '</Relationships>',
+    'xl/worksheets/sheet1.xml':
+      '<worksheet><sheetData>' +
+      '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>' +
+      '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>98.5</v></c></row>' +
+      '</sheetData></worksheet>',
+    'xl/worksheets/sheet2.xml':
+      '<x:worksheet><x:sheetData>' +
+      '<x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>总计</x:t></x:is></x:c><x:c r="B1"><x:v>1</x:v></x:c></x:row>' +
+      '</x:sheetData></x:worksheet>',
+  });
+  const pptxBuf = buildMinimalZip({
+    'ppt/slides/slide1.xml':
+      '<p:sld><p:cSld><p:spTree>' +
+      '<p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>发布会封面</a:t></a:r></a:p></p:txBody></p:sp>' +
+      '<p:sp><p:txBody><a:p><a:r><a:t>核心亮点一</a:t></a:r></a:p></p:txBody></p:sp>' +
+      '</p:spTree></p:cSld></p:sld>',
+    'ppt/notesSlides/notesSlide1.xml':
+      '<p:notes><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>开场 30 秒介绍</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>',
+  });
+
+  // 1. Parser unit checks
+  const docRes = parseOfficePreview(docxBuf, '.docx');
+  assert.equal(docRes.kind, 'docx');
+  assert.equal(docRes.blocks[0].type, 'heading');
+  assert.equal(docRes.blocks[0].text, '季度汇报');
+  assert.equal(docRes.blocks[1].text, '第一段正文 & 要点');
+  assert.equal(docRes.blocks[2].type, 'table');
+
+  const xlsRes = parseOfficePreview(xlsxBuf, '.xlsx');
+  assert.equal(xlsRes.kind, 'xlsx');
+  assert.equal(xlsRes.sheets.length, 2);
+  assert.equal(xlsRes.sheets[0].name, '评分明细');
+  assert.deepEqual(xlsRes.sheets[0].rows[1], ['张三', '98.5']);
+  assert.equal(xlsRes.sheets[1].name, '汇总');
+  assert.deepEqual(xlsRes.sheets[1].rows[0], ['总计', '1']);
+
+  const pptRes = parseOfficePreview(pptxBuf, '.pptx');
+  assert.equal(pptRes.kind, 'pptx');
+  assert.equal(pptRes.slides[0].title, '发布会封面');
+  assert.deepEqual(pptRes.slides[0].paragraphs, ['核心亮点一']);
+  assert.equal(pptRes.slides[0].notes, '开场 30 秒介绍');
+
+  // Misnamed .docx saved as .doc auto-detects ZIP; binary .doc falls back to legacy-office
+  assert.equal(parseOfficePreview(docxBuf, '.doc').kind, 'docx');
+  assert.equal(parseOfficePreview(Buffer.from('D0CF11E0legacy'), '.doc').kind, 'legacy-office');
+  assert.equal(parseOfficePreview(Buffer.from('%PDF-1.7'), '.pdf').kind, 'pdf');
+
+  // 2. HTTP /m/api/artifact & /m/api/file integration + Phone B isolation
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-office-test-'));
+  const scopedDir = path.join(tmpDir, 'scoped');
+  const outsideDir = path.join(tmpDir, 'outside');
+  fs.mkdirSync(scopedDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const scopedXlsx = path.join(scopedDir, 'report.xlsx');
+  const outsideXlsx = path.join(outsideDir, 'secret.xlsx');
+  const scopedPdf = path.join(scopedDir, 'manual.pdf');
+  fs.writeFileSync(scopedXlsx, xlsxBuf);
+  fs.writeFileSync(outsideXlsx, xlsxBuf);
+  fs.writeFileSync(scopedPdf, Buffer.from('%PDF-1.7\n%mock\n'));
+
+  const ALLOWED_CID = '33333333-3333-4333-8333-333333333333';
+  const pfManager = createProjectFilesManager({
+    staticRoots: [{ id: 'proj-scoped', name: 'Scoped', dir: scopedDir }],
+  });
+  const scopedApi = createMobileApiHandler({
+    getTargetInfo: async () => ({ port: 0, csrfToken: '' }),
+    projectScope: {
+      isCascadeBlockedAsync: async (cid) => cid !== ALLOWED_CID,
+    },
+    projectFilesManager: pfManager,
+  });
+
+  const srv = http.createServer(async (req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+    const handled = await scopedApi(pathname, req, res, { setCookie: '' });
+    if (!handled) {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  try {
+    // Project-root ?root=&path= Excel preview succeeds
+    const r1 = await fetch(`http://127.0.0.1:${port}/m/api/artifact?root=proj-scoped&path=report.xlsx`);
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.kind, 'xlsx');
+    assert.equal(j1.sheets.length, 2);
+    assert.ok(j1.downloadUrl.includes('/relay-files/download'));
+
+    // Scoped URI Excel preview & raw /m/api/file succeed
+    const uScoped = encodeURIComponent(pathToFileURL(scopedXlsx).href);
+    const r2 = await fetch(`http://127.0.0.1:${port}/m/api/artifact?uri=${uScoped}&cascadeId=${ALLOWED_CID}`);
+    assert.equal(r2.status, 200);
+    const j2 = await r2.json();
+    assert.equal(j2.kind, 'xlsx');
+
+    const rPdf = await fetch(
+      `http://127.0.0.1:${port}/m/api/file?uri=${encodeURIComponent(pathToFileURL(scopedPdf).href)}&cascadeId=${ALLOWED_CID}`,
+    );
+    assert.equal(rPdf.status, 200);
+    assert.equal(rPdf.headers.get('content-type'), 'application/pdf');
+    assert.ok((rPdf.headers.get('content-disposition') || '').startsWith('inline;'));
+
+    // Outside-project URI MUST be blocked with 403 on Phone B!
+    const uOut = encodeURIComponent(pathToFileURL(outsideXlsx).href);
+    const rBlock = await fetch(`http://127.0.0.1:${port}/m/api/artifact?uri=${uOut}&cascadeId=${ALLOWED_CID}`);
+    assert.equal(rBlock.status, 403);
+    const rBlockFile = await fetch(`http://127.0.0.1:${port}/m/api/file?uri=${uOut}&cascadeId=${ALLOWED_CID}`);
+    assert.equal(rBlockFile.status, 403);
+  } finally {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
